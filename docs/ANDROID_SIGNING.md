@@ -37,3 +37,26 @@ Do not create a new keystore for ordinary releases. A different signing key chan
 ## Verification
 
 Run Android signing doctor manually whenever signing configuration is changed. It validates secret presence, Base64 decoding, keystore password and alias without printing secret values.
+
+## Verify certificate continuity before updating an installed APK
+
+Run **Android signing doctor** from GitHub Actions on `main`. Its optional
+`expected_certificate_sha256` input is the SHA-256 fingerprint of the
+**signing certificate of the APK currently installed on the device**, not the
+APK file checksum, not a Play Console upload key, and not the temporary key
+used by the size audit.
+
+If you have the exact currently installed APK file, obtain its certificate
+fingerprint locally with Android SDK's `apksigner verify --print-certs
+/path/to/installed.apk`. Supply the reported signer certificate SHA-256
+fingerprint as the doctor input. The workflow compares it against the stable
+GitHub release keystore certificate, and fails if they differ.
+
+Without the reference fingerprint, the doctor only verifies the stable
+keystore and displays its public certificate SHA-256. It does **not** certify
+in-place upgrade compatibility. Never upload keystores, passwords, private
+keys, personal app data or the diary's contents into a PR or issue.
+
+Only after a matching signer, a higher versionCode, a real-device backup and
+a verified in-place installation should an APK be considered an eligible
+update. A successful CI audit using disposable signing is not an update APK.
