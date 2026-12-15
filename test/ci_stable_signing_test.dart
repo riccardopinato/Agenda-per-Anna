@@ -42,6 +42,12 @@ void main() {
     expect(bootstrap, contains('Riutilizzo la keystore release stabile esistente'));
 
     expect(doctor, contains('Decode and verify stable keystore'));
+    expect(doctor, contains('expected_certificate_sha256:'));
+    expect(doctor, contains('Signing certificate SHA-256:'));
+    expect(doctor, contains('Signing certificate mismatch'));
+    expect(doctor, contains('NOT_VERIFIED'));
+    expect(doctor, contains('keytool -exportcert'));
+    expect(doctor, isNot(contains('keytool -genkeypair')));
     expect(legacyRecovery, contains('annas-diary-sideload-signing-v2'));
     expect(legacyRecovery, contains('SIGNING_MIGRATION_PASSPHRASE'));
     expect(legacyRecovery, contains('legacy-sideload.jks.enc'));
