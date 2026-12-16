@@ -1302,7 +1302,13 @@ class AgendaStore extends ChangeNotifier {
 
   Future<void> load() async {
     final prefs = await _localState();
-    await _recoverInterruptedBackupRestore(prefs);
+    // Startup recovery shares the marker and media with manual restore.
+    while (_backupRestoreIdle != null) {
+      await _backupRestoreIdle!.future;
+    }
+    await _runExclusiveBackupRestore(
+      () => _recoverInterruptedBackupRestore(prefs),
+    );
     _activeAccountId = prefs.getString(_activeAccountKey);
     _localEntrySelected = prefs.getBool(_localEntrySelectedKey) == true;
     // The persisted working set is immediately usable. Cloud reconciliation
@@ -2211,7 +2217,34 @@ class AgendaStore extends ChangeNotifier {
   BackupSummary inspectBackupZip(Uint8List bytes) =>
       inspectBackup(_decodeAndValidateBackupZip(bytes).dataJson);
 
+  // Both storage singletons are shared across AgendaStore instances.
+  // A concurrent restore must never recover the first one's marker.
+  static Completer<void>? _backupRestoreIdle;
+
+  static Future<void> _runExclusiveBackupRestore(
+    Future<void> Function() restore,
+  ) async {
+    if (_backupRestoreIdle != null) {
+      throw StateError('backup_restore_in_progress');
+    }
+    final idle = Completer<void>();
+    _backupRestoreIdle = idle;
+    try {
+      await restore();
+    } finally {
+      _backupRestoreIdle = null;
+      idle.complete();
+    }
+  }
+
   Future<void> restoreBackupZip(
+    Uint8List bytes, {
+    required bool merge,
+  }) => _runExclusiveBackupRestore(
+      () => _restoreBackupZipExclusively(bytes, merge: merge),
+    );
+
+  Future<void> _restoreBackupZipExclusively(
     Uint8List bytes, {
     required bool merge,
   }) async {
@@ -2271,6 +2304,13 @@ class AgendaStore extends ChangeNotifier {
       _backupDomain.inspectBackup(raw);
 
   Future<void> restoreBackup(
+    String raw, {
+    required bool merge,
+  }) => _runExclusiveBackupRestore(
+      () => _restoreBackupExclusively(raw, merge: merge),
+    );
+
+  Future<void> _restoreBackupExclusively(
     String raw, {
     required bool merge,
   }) async {

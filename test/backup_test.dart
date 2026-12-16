@@ -69,6 +69,42 @@ void main() {
     expect(restored.localSnapshots, hasLength(1));
   });
 
+  test('concurrent ZIP/JSON restores cannot replace an active marker',
+      () async {
+    final source = AgendaStore();
+    source.journals['2026-09-21'] = const DayJournal(beautiful: 'First');
+    final firstZip = await source.createBackupZip();
+    source.journals['2026-09-21'] = const DayJournal(beautiful: 'Second');
+    final secondJson = await source.createBackupJson();
+
+    final receiver = AgendaStore();
+    final first = receiver.restoreBackupZip(firstZip, merge: false);
+    try {
+      // Use two stores: they still write to the same durable marker.
+      await expectLater(
+        AgendaStore().restoreBackup(secondJson, merge: false),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            'backup_restore_in_progress',
+          ),
+        ),
+      );
+    } finally {
+      await first;
+    }
+
+    expect(receiver.journal(DateTime(2026, 9, 21)).beautiful, 'First');
+    final restarted = AgendaStore();
+    await restarted.load();
+    expect(restarted.journal(DateTime(2026, 9, 21)).beautiful, 'First');
+
+    // The same entry point can run again after the first is complete.
+    await restarted.restoreBackup(secondJson, merge: false);
+    expect(restarted.journal(DateTime(2026, 9, 21)).beautiful, 'Second');
+  });
+
   test('invalid backup is rejected before restore', () {
     final store = AgendaStore();
 
