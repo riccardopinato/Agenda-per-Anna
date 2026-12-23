@@ -133,10 +133,21 @@ extension RecurringLifeAgendaStore on AgendaStore {
     final baseIndex = scope == RecurringEditScope.wholeSeries
         ? series.first.recurrenceIndex
         : selected.recurrenceIndex;
+    // Agenda dates are civil days, not elapsed 24-hour durations.
+    final selectedDay = DateTime.utc(
+      selected.date.year,
+      selected.date.month,
+      selected.date.day,
+    );
+    final editedDay = DateTime.utc(
+      edited.date.year,
+      edited.date.month,
+      edited.date.day,
+    );
     final baseDate = scope == RecurringEditScope.wholeSeries
         ? addCivilDays(
             series.first.date,
-            edited.date.difference(selected.date).inDays,
+            editedDay.difference(selectedDay).inDays,
           )
         : edited.date;
 
