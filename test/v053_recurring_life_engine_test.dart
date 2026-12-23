@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:timezone/data/latest.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
 
 import 'package:agenda_per_anna/local_state_store.dart';
 import 'package:agenda_per_anna/main.dart';
@@ -159,6 +161,69 @@ void main() {
     expect(updated[3].date, DateTime(2026, 10, 23));
     store.dispose();
   });
+
+  for (final shift in [1, -1]) {
+    test('whole-series move by $shift civil day across spring DST', () async {
+      tzdata.initializeTimeZones();
+      final rome = tz.getLocation('Europe/Rome');
+      final store = AgendaStore();
+      await store.load();
+      const seriesId = 'synthetic-dst-series';
+      for (var index = 0; index < 3; index++) {
+        await store.upsert(
+          AgendaItem(
+            id: 'dst-$index',
+            title: 'Synthetic task',
+            note: '',
+            date: tz.TZDateTime(rome, 2027, 3, 27 + index),
+            type: ItemType.task,
+            done: index == 1,
+            recurrenceRule: RecurrenceRule.daily,
+            recurrenceSeriesId: seriesId,
+            recurrenceIndex: index,
+            recurrenceCount: 3,
+          ),
+          synchronizeReminders: false,
+        );
+      }
+      final series = store.recurrenceSeriesFor(store.items.first);
+      final selected = series[shift > 0 ? 1 : 2];
+      final moved = tz.TZDateTime(rome, 2027, 3, selected.date.day + shift);
+      // Explicit named timezone makes this deterministic even on UTC CI.
+      expect(moved.difference(selected.date).inHours, shift * 23);
+      await store.updateRecurringOccurrence(
+        selected.copyWith(date: moved),
+        scope: RecurringEditScope.wholeSeries,
+      );
+      void verify(AgendaStore candidate) {
+        final updated = candidate.recurrenceSeriesFor(candidate.items.first);
+        expect(updated.map((item) => item.date).toList(), [
+          for (var i = 0; i < 3; i++) DateTime(2027, 3, 27 + i + shift),
+        ]);
+        expect(
+          updated.map((item) => item.id).toList(),
+          ['dst-0', 'dst-1', 'dst-2'],
+        );
+        expect(updated.map((item) => item.done).toList(), [false, true, false]);
+        expect(updated.map((item) => item.recurrenceIndex).toList(), [0, 1, 2]);
+        expect(
+          updated.every(
+            (item) =>
+                item.recurrenceSeriesId == seriesId &&
+                item.recurrenceCount == 3 &&
+                item.recurrenceRule == RecurrenceRule.daily,
+          ),
+          isTrue,
+        );
+      }
+      verify(store);
+      store.dispose();
+      final reloaded = AgendaStore();
+      await reloaded.load();
+      verify(reloaded);
+      reloaded.dispose();
+    });
+  }
 
   test('future-series delete reuses Trash lifecycle', () async {
     final store = AgendaStore();
