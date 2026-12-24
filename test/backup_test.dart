@@ -286,6 +286,74 @@ void main() {
     }
   });
 
+  test('ordinary photo transaction survives an earlier GC deleting same content', () async {
+    final stale = AgendaStore();
+    final writer = AgendaStore();
+    final reopened = AgendaStore();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final bytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 19 + 7) % 251));
+    final date = DateTime(2026, 9, 25);
+    Future<void>? maintenance;
+    Future<void>? write;
+    try {
+      await stale.load();
+      await writer.load();
+      // Same content already physically present but unreferenced: old GC owns deletion.
+      final expectedId = await MediaAssetStore.instance.put(bytes);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(expectedId));
+      AgendaStore.beforeMediaPruneForTesting = () {
+        if (!entered.isCompleted) entered.complete();
+        return release.future;
+      };
+      maintenance = stale.runMediaMaintenanceForTesting();
+      await entered.future.timeout(const Duration(seconds: 10));
+      var writerEntered = false;
+      var orphanDeletedBeforePut = false;
+      write = writer.withDiaryMediaTransaction((put) async {
+        writerEntered = true;
+        orphanDeletedBeforePut =
+            !(await MediaAssetStore.instance.listStoredAssetIds()).contains(expectedId);
+        final id = await put(bytes);
+        final thumbnailId = await put(bytes);
+        expect(id, expectedId);
+        expect(thumbnailId, expectedId);
+        await writer.saveJournal(date, DayJournal(blocks: [
+          DiaryBlock(id: 'ordinary-photo-gc', type: DiaryBlockType.photo,
+            createdAt: date, mediaAssetId: id,
+            mediaThumbnailAssetId: thumbnailId, ocrScanned: true),
+        ]));
+      });
+      final enteredBeforeGcRelease = writerEntered;
+      // Reproduce the old ordering if the original direct writer enters immediately.
+      if (enteredBeforeGcRelease) await write;
+      release.complete();
+      await maintenance;
+      await write;
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(expectedId));
+      expect(await MediaAssetStore.instance.read(expectedId), orderedEquals(bytes));
+      expect(enteredBeforeGcRelease, isFalse);
+      expect(orphanDeletedBeforePut, isTrue);
+      expect(LocalStateStore.instance.getKeys().any((key) =>
+          LocalStateStore.instance.getString(key)?.contains(expectedId) ?? false), isTrue);
+      await reopened.load();
+      final photo = reopened.journal(date).blocks.single;
+      expect(photo.mediaAssetId, expectedId);
+      expect(photo.mediaThumbnailAssetId, expectedId);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(expectedId));
+      expect(await MediaAssetStore.instance.read(expectedId), orderedEquals(bytes));
+    } finally {
+      if (!release.isCompleted) release.complete();
+      try {
+        if (maintenance != null) await maintenance;
+        if (write != null) await write;
+      } finally {
+        AgendaStore.beforeMediaPruneForTesting = null;
+        stale.dispose(); writer.dispose(); reopened.dispose();
+      }
+    }
+  });
+
   test('invalid backup is rejected before restore', () {
     final store = AgendaStore();
 

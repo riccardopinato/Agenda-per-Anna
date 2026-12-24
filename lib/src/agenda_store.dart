@@ -3131,6 +3131,11 @@ class AgendaStore extends ChangeNotifier {
 
   DayJournal journal(DateTime date) => journals[dateKey(date)] ?? const DayJournal();
 
+  // Test seam: the existing ordinary writer directly puts and then saves.
+  Future<void> withDiaryMediaTransaction(
+    Future<void> Function(Future<String> Function(Uint8List) put) writeAndSave,
+  ) => writeAndSave(MediaAssetStore.instance.put);
+
   Future<void> saveJournal(DateTime date, DayJournal journal, {
     Cap0160TagEditGuard? scopeGuard,
   }) async {
