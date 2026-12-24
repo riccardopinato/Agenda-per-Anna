@@ -1270,14 +1270,27 @@ class AgendaStore extends ChangeNotifier {
     );
 
     for (final key in prefs.getKeys()) {
-      if (key == _journalsKey || key == _trashKey) continue;
       final raw = prefs.getString(key);
-      if (raw == null || !raw.contains('AssetId')) continue;
+      if (raw == null ||
+          (key != _journalsKey && key != _trashKey && !raw.contains('AssetId'))) {
+        continue;
+      }
       try {
-        _collectAssetIdsFromJson(jsonDecode(raw), referenced);
-      } catch (_) {}
+        final decoded = jsonDecode(raw);
+        if ((key == _journalsKey && decoded is! Map) ||
+            (key == _trashKey && decoded is! List)) {
+          return;
+        }
+        _collectAssetIdsFromJson(decoded, referenced);
+      } catch (_) {
+        return; // Cannot establish complete reference set; do not delete media.
+      }
     }
 
+    if (kDebugMode) {
+      final beforePrune = beforeMediaPruneForTesting;
+      if (beforePrune != null) await beforePrune();
+    }
     await MediaAssetStore.instance.prune(referenced);
   }
 
@@ -1291,12 +1304,30 @@ class AgendaStore extends ChangeNotifier {
     );
   }
 
+  @visibleForTesting
+  Future<void> runMediaMaintenanceForTesting() => _runMediaMaintenance();
+
+  @visibleForTesting
+  static Future<void> Function()? beforeMediaPruneForTesting;
+
   Future<void> _runMediaMaintenance() async {
+    if (_backupRestoreIdle != null || _mediaMaintenanceIdle != null) return;
+    final idle = Completer<void>();
+    _mediaMaintenanceIdle = idle;
     try {
       final prefs = await _localState();
+      // A durable pending marker remains recovery's responsibility.
+      if (prefs.getString(_backupRestoreTransactionKey) != null ||
+          prefs.corruptKeys.isNotEmpty ||
+          prefs.recoveredKeys.contains(_backupRestoreTransactionKey)) {
+        return;
+      }
       await _pruneUnreferencedMedia(prefs);
     } catch (_) {
       // Media maintenance is best-effort and must never block app startup.
+    } finally {
+      _mediaMaintenanceIdle = null;
+      idle.complete();
     }
   }
 
@@ -2220,17 +2251,37 @@ class AgendaStore extends ChangeNotifier {
   // Both storage singletons are shared across AgendaStore instances.
   // A concurrent restore must never recover the first one's marker.
   static Completer<void>? _backupRestoreIdle;
+  static Completer<void>? _mediaMaintenanceIdle;
+
+  @visibleForTesting
+  static void Function()? beforeBackupRestoreForTesting;
 
   static Future<void> _runExclusiveBackupRestore(
     Future<void> Function() restore,
-  ) async {
-    if (_backupRestoreIdle != null) {
-      throw StateError('backup_restore_in_progress');
+  ) => _runExclusiveMediaMutation(restore, isRestore: true);
+
+  static Future<void> _runExclusiveMediaMutation(
+    Future<void> Function() mutate, {
+    required bool isRestore,
+  }) async {
+    if (isRestore) {
+      if (_backupRestoreIdle != null) {
+        throw StateError('backup_restore_in_progress');
+      }
+    } else {
+      // Ordinary writers queue behind an active restore or media writer.
+      while (_backupRestoreIdle != null) {
+        await _backupRestoreIdle!.future;
+      }
     }
     final idle = Completer<void>();
     _backupRestoreIdle = idle;
     try {
-      await restore();
+      // Claim before awaiting existing GC; no new GC may enter.
+      final maintenance = _mediaMaintenanceIdle;
+      if (maintenance != null) await maintenance.future;
+      if (kDebugMode && isRestore) beforeBackupRestoreForTesting?.call();
+      await mutate();
     } finally {
       _backupRestoreIdle = null;
       idle.complete();
@@ -3091,6 +3142,24 @@ class AgendaStore extends ChangeNotifier {
   }
 
   DayJournal journal(DateTime date) => journals[dateKey(date)] ?? const DayJournal();
+
+  /// Serializes ordinary diary media writes and durable save with GC/restore.
+  /// Call only after picker/caption, and await each put and the save.
+  Future<void> withDiaryMediaTransaction(
+    Future<void> Function(Future<String> Function(Uint8List) put) writeAndSave,
+  ) => _runExclusiveMediaMutation(
+      () => writeAndSave(MediaAssetStore.instance.put), isRestore: false);
+
+  /// Commits retained editor pages only after any older GC has completed.
+  /// The editor keeps its draft media until the callback has succeeded.
+  static Future<bool> commitDiaryDraft(Future<bool> Function() save) async {
+    var saved = false;
+    await _runExclusiveMediaMutation(
+      () async { saved = await save(); },
+      isRestore: false,
+    );
+    return saved;
+  }
 
   Future<void> saveJournal(DateTime date, DayJournal journal, {
     Cap0160TagEditGuard? scopeGuard,
