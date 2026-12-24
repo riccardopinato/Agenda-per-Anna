@@ -3150,8 +3150,16 @@ class AgendaStore extends ChangeNotifier {
   ) => _runExclusiveMediaMutation(
       () => writeAndSave(MediaAssetStore.instance.put), isRestore: false);
 
-  // Test seam: preserve the previous direct editor callback behavior.
-  static Future<bool> commitDiaryDraft(Future<bool> Function() save) => save();
+  /// Commits retained editor pages only after any older GC has completed.
+  /// The editor keeps its draft media until the callback has succeeded.
+  static Future<bool> commitDiaryDraft(Future<bool> Function() save) async {
+    var saved = false;
+    await _runExclusiveMediaMutation(
+      () async { saved = await save(); },
+      isRestore: false,
+    );
+    return saved;
+  }
 
   Future<void> saveJournal(DateTime date, DayJournal journal, {
     Cap0160TagEditGuard? scopeGuard,

@@ -442,7 +442,10 @@ class _DiarySketchbookScreenState extends State<DiarySketchbookScreen> {
     setState(() => _savingSketch = true);
     var ok = false;
     try {
-      ok = await callback(pages.map(_clonePage).toList(growable: false));
+      ok = await AgendaStore.commitDiaryDraft(() async {
+          if (!mounted) return false;
+          return callback(pages.map(_clonePage).toList(growable: false));
+        });
     } catch (_) {
       ok = false;
     }
