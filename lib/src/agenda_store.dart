@@ -1272,11 +1272,15 @@ class AgendaStore extends ChangeNotifier {
     for (final key in prefs.getKeys()) {
       final raw = prefs.getString(key);
       if (raw == null ||
-          (key != _journalsKey && key != _trashKey && !raw.contains('AssetId'))) continue;
+          (key != _journalsKey && key != _trashKey && !raw.contains('AssetId'))) {
+        continue;
+      }
       try {
         final decoded = jsonDecode(raw);
         if ((key == _journalsKey && decoded is! Map) ||
-            (key == _trashKey && decoded is! List)) return;
+            (key == _trashKey && decoded is! List)) {
+          return;
+        }
         _collectAssetIdsFromJson(decoded, referenced);
       } catch (_) {
         return; // Cannot establish complete reference set; do not delete media.
