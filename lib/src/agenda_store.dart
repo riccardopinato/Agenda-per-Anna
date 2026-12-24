@@ -2258,18 +2258,30 @@ class AgendaStore extends ChangeNotifier {
 
   static Future<void> _runExclusiveBackupRestore(
     Future<void> Function() restore,
-  ) async {
-    if (_backupRestoreIdle != null) {
-      throw StateError('backup_restore_in_progress');
+  ) => _runExclusiveMediaMutation(restore, isRestore: true);
+
+  static Future<void> _runExclusiveMediaMutation(
+    Future<void> Function() mutate, {
+    required bool isRestore,
+  }) async {
+    if (isRestore) {
+      if (_backupRestoreIdle != null) {
+        throw StateError('backup_restore_in_progress');
+      }
+    } else {
+      // Ordinary writers queue behind an active restore or media writer.
+      while (_backupRestoreIdle != null) {
+        await _backupRestoreIdle!.future;
+      }
     }
     final idle = Completer<void>();
     _backupRestoreIdle = idle;
     try {
-      // Claim restore first so new GC cannot enter; let existing GC finish.
+      // Claim before awaiting existing GC; no new GC may enter.
       final maintenance = _mediaMaintenanceIdle;
       if (maintenance != null) await maintenance.future;
-      if (kDebugMode) beforeBackupRestoreForTesting?.call();
-      await restore();
+      if (kDebugMode && isRestore) beforeBackupRestoreForTesting?.call();
+      await mutate();
     } finally {
       _backupRestoreIdle = null;
       idle.complete();
@@ -3131,10 +3143,12 @@ class AgendaStore extends ChangeNotifier {
 
   DayJournal journal(DateTime date) => journals[dateKey(date)] ?? const DayJournal();
 
-  // Test seam: the existing ordinary writer directly puts and then saves.
+  /// Serializes ordinary diary media writes and durable save with GC/restore.
+  /// Call only after picker/caption, and await each put and the save.
   Future<void> withDiaryMediaTransaction(
     Future<void> Function(Future<String> Function(Uint8List) put) writeAndSave,
-  ) => writeAndSave(MediaAssetStore.instance.put);
+  ) => _runExclusiveMediaMutation(
+      () => writeAndSave(MediaAssetStore.instance.put), isRestore: false);
 
   Future<void> saveJournal(DateTime date, DayJournal journal, {
     Cap0160TagEditGuard? scopeGuard,

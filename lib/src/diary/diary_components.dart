@@ -1636,6 +1636,14 @@ class _DiaryMemoryCardState extends State<DiaryMemoryCard> {
     );
   }
 
+  bool _isDiaryMediaEditCurrent(
+    AgendaStore store,
+    DateTime date,
+    Cap0160TagEditGuard guard,
+  ) =>
+      mounted && identical(widget.store, store) && widget.date == date &&
+      guard.isCurrent;
+
   Future<void> _applyTemplate() async {
     if (templateBusy) return;
     setState(() => templateBusy = true);
@@ -1723,36 +1731,49 @@ class _DiaryMemoryCardState extends State<DiaryMemoryCard> {
 
   Future<void> _addPhoto() async {
     if (photoBusy) return;
+    final store = widget.store;
+    final date = widget.date;
+    final guard = Cap0160TagEditGuard(store);
+    bool current() => _isDiaryMediaEditCurrent(store, date, guard);
+    if (!current()) return;
     final source = await _chooseDiaryImageSource(context);
-    if (source == null || !mounted) return;
+    if (source == null || !mounted || !current() || photoBusy) return;
 
     setState(() => photoBusy = true);
     try {
       final imageBytes = await _pickCompressedDiaryImageBytes(source);
-      if (imageBytes == null || !mounted) return;
+      if (imageBytes == null || !mounted || !current()) return;
+      final caption = await showDiaryCaptionEditor(context, adding: true);
+      if (caption == null || !current()) return;
 
-      final caption = await showDiaryCaptionEditor(
-        context,
-        adding: true,
-      );
-      if (caption == null) return;
-
-      final mediaAssetId = await MediaAssetStore.instance.put(imageBytes);
-      final mediaThumbnailAssetId = await MediaAssetStore.instance.put(
-        await _diaryThumbnailBytes(imageBytes),
-      );
-      final blocks = [
-        ...widget.store.journal(widget.date).blocks,
-        DiaryBlock(
-          id: const Uuid().v4(),
-          type: DiaryBlockType.photo,
-          createdAt: DateTime.now(),
-          text: caption,
-          mediaAssetId: mediaAssetId,
-          mediaThumbnailAssetId: mediaThumbnailAssetId,
-        ),
-      ];
-      await _saveBlocks(blocks);
+      final thumbnailBytes = await _diaryThumbnailBytes(imageBytes);
+      if (!current()) return;
+      await store.withDiaryMediaTransaction((put) async {
+        if (!current()) return;
+        final mediaAssetId = await put(imageBytes);
+        if (!current()) return;
+        final mediaThumbnailAssetId = await put(thumbnailBytes);
+        if (!current()) return;
+        final journal = store.journal(date);
+        final blocks = [
+          ...journal.blocks,
+          DiaryBlock(
+            id: const Uuid().v4(),
+            type: DiaryBlockType.photo,
+            createdAt: DateTime.now(),
+            text: caption,
+            mediaAssetId: mediaAssetId,
+            mediaThumbnailAssetId: mediaThumbnailAssetId,
+          ),
+        ];
+        await store.saveJournal(
+          date,
+          journal.copyWith(blocks: blocks),
+          scopeGuard: guard,
+        );
+      });
+    } on Cap0160ScopeChanged {
+      return;
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1767,31 +1788,43 @@ class _DiaryMemoryCardState extends State<DiaryMemoryCard> {
 
   Future<void> _addVoice() async {
     if (voiceBusy) return;
+    final store = widget.store;
+    final date = widget.date;
+    final guard = Cap0160TagEditGuard(store);
+    bool current() => _isDiaryMediaEditCurrent(store, date, guard);
+    if (!current()) return;
     setState(() => voiceBusy = true);
     try {
       final capture = await _captureVoiceClip(context);
-      if (capture == null || !mounted) return;
+      if (capture == null || !mounted || !current()) return;
+      final caption = await showDiaryCaptionEditor(context, adding: true);
+      if (caption == null || !current()) return;
 
-      final caption = await showDiaryCaptionEditor(
-        context,
-        adding: true,
-      );
-      if (caption == null) return;
-
-      final mediaAssetId = await MediaAssetStore.instance.put(capture.bytes);
-      final blocks = [
-        ...widget.store.journal(widget.date).blocks,
-        DiaryBlock(
-          id: const Uuid().v4(),
-          type: DiaryBlockType.voice,
-          createdAt: DateTime.now(),
-          text: caption,
-          mediaAssetId: mediaAssetId,
-          audioDurationMs: capture.durationMs,
-          audioMimeType: capture.mimeType,
-        ),
-      ];
-      await _saveBlocks(blocks);
+      await store.withDiaryMediaTransaction((put) async {
+        if (!current()) return;
+        final mediaAssetId = await put(capture.bytes);
+        if (!current()) return;
+        final journal = store.journal(date);
+        final blocks = [
+          ...journal.blocks,
+          DiaryBlock(
+            id: const Uuid().v4(),
+            type: DiaryBlockType.voice,
+            createdAt: DateTime.now(),
+            text: caption,
+            mediaAssetId: mediaAssetId,
+            audioDurationMs: capture.durationMs,
+            audioMimeType: capture.mimeType,
+          ),
+        ];
+        await store.saveJournal(
+          date,
+          journal.copyWith(blocks: blocks),
+          scopeGuard: guard,
+        );
+      });
+    } on Cap0160ScopeChanged {
+      return;
     } finally {
       if (mounted) setState(() => voiceBusy = false);
     }
@@ -1858,33 +1891,56 @@ class _DiaryMemoryCardState extends State<DiaryMemoryCard> {
   }
 
   Future<void> _replacePhoto(DiaryBlock block) async {
+    if (photoBusy) return;
+    final store = widget.store;
+    final date = widget.date;
+    final guard = Cap0160TagEditGuard(store);
+    bool current() => _isDiaryMediaEditCurrent(store, date, guard);
+    bool samePhoto(DiaryBlock candidate) =>
+        candidate.id == block.id &&
+        candidate.type == DiaryBlockType.photo &&
+        candidate.mediaAssetId == block.mediaAssetId &&
+        candidate.mediaThumbnailAssetId == block.mediaThumbnailAssetId &&
+        candidate.imageBase64 == block.imageBase64;
+    if (!current()) return;
     final source = await _chooseDiaryImageSource(context);
-    if (source == null || !mounted) return;
+    if (source == null || !mounted || !current() || photoBusy) return;
 
     setState(() => photoBusy = true);
     try {
       final imageBytes = await _pickCompressedDiaryImageBytes(source);
-      if (imageBytes == null) return;
+      if (imageBytes == null || !current()) return;
 
-      final mediaAssetId = await MediaAssetStore.instance.put(imageBytes);
-      final mediaThumbnailAssetId = await MediaAssetStore.instance.put(
-        await _diaryThumbnailBytes(imageBytes),
-      );
-      final blocks = [...widget.store.journal(widget.date).blocks];
-      final index =
-          blocks.indexWhere((candidate) => candidate.id == block.id);
-      if (index >= 0) {
-        blocks[index] = block.copyWith(
-          // The new image must not inherit the previous image description.
-          altText: '',
-          imageBase64: '',
-          mediaAssetId: mediaAssetId,
-          mediaThumbnailAssetId: mediaThumbnailAssetId,
-          ocrText: '',
-          ocrScanned: false,
-        );
-        await _saveBlocks(blocks);
-      }
+      final thumbnailBytes = await _diaryThumbnailBytes(imageBytes);
+      if (!current()) return;
+      await store.withDiaryMediaTransaction((put) async {
+        if (!current() || !store.journal(date).blocks.any(samePhoto)) return;
+        final mediaAssetId = await put(imageBytes);
+        if (!current()) return;
+        final mediaThumbnailAssetId = await put(thumbnailBytes);
+        if (!current()) return;
+        final journal = store.journal(date);
+        final blocks = [...journal.blocks];
+        final index = blocks.indexWhere(samePhoto);
+        if (index >= 0) {
+          blocks[index] = blocks[index].copyWith(
+            // The new image must not inherit the previous image description.
+            altText: '',
+            imageBase64: '',
+            mediaAssetId: mediaAssetId,
+            mediaThumbnailAssetId: mediaThumbnailAssetId,
+            ocrText: '',
+            ocrScanned: false,
+          );
+          await store.saveJournal(
+            date,
+            journal.copyWith(blocks: blocks),
+            scopeGuard: guard,
+          );
+        }
+      });
+    } on Cap0160ScopeChanged {
+      return;
     } finally {
       if (mounted) setState(() => photoBusy = false);
     }

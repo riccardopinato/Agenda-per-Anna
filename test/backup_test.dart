@@ -354,6 +354,171 @@ void main() {
     }
   });
 
+  test('media GC skips during ordinary voice put and awaited commit', () async {
+    final stale = AgendaStore();
+    final writer = AgendaStore();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final bytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 23 + 5) % 251));
+    final date = DateTime(2026, 9, 26);
+    Future<void>? write;
+    late String assetId;
+    try {
+      await stale.load();
+      await writer.load();
+      write = writer.withDiaryMediaTransaction((put) async {
+        assetId = await put(bytes);
+        entered.complete();
+        await release.future;
+        await writer.saveJournal(date, DayJournal(blocks: [
+          DiaryBlock(id: 'ordinary-voice-gc', type: DiaryBlockType.voice,
+            createdAt: date, mediaAssetId: assetId),
+        ]));
+      });
+      await entered.future.timeout(const Duration(seconds: 10));
+      var pruneEntered = false;
+      AgendaStore.beforeMediaPruneForTesting = () async { pruneEntered = true; };
+      await stale.runMediaMaintenanceForTesting();
+      final prunedBeforeCommit = pruneEntered;
+      release.complete();
+      await write;
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(assetId));
+      expect(await MediaAssetStore.instance.read(assetId), orderedEquals(bytes));
+      expect(prunedBeforeCommit, isFalse);
+      await stale.runMediaMaintenanceForTesting();
+      expect(pruneEntered, isTrue);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(assetId));
+      expect(await MediaAssetStore.instance.read(assetId), orderedEquals(bytes));
+    } finally {
+      if (!release.isCompleted) release.complete();
+      try { if (write != null) await write; } finally {
+        AgendaStore.beforeMediaPruneForTesting = null;
+        stale.dispose(); writer.dispose();
+      }
+    }
+  });
+
+  test('failed ordinary media commit releases GC exclusion', () async {
+    final stale = AgendaStore();
+    final writer = AgendaStore();
+    final bytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 29 + 11) % 251));
+    final date = DateTime(2026, 9, 27);
+    late String assetId;
+    try {
+      await stale.load();
+      await writer.load();
+      await expectLater(writer.withDiaryMediaTransaction((put) async {
+        assetId = await put(bytes);
+        LocalStateStore.instance.failNextBatchForTesting();
+        await writer.saveJournal(date, DayJournal(blocks: [
+          DiaryBlock(id: 'failed-media-gc', type: DiaryBlockType.voice,
+            createdAt: date, mediaAssetId: assetId),
+        ]));
+      }), throwsA(isA<StateError>().having((e) => e.message, 'message', 'injected_local_batch_failure')));
+      expect(writer.journal(date).blocks, isEmpty);
+      expect(LocalStateStore.instance.getKeys().any((key) =>
+          LocalStateStore.instance.getString(key)?.contains(assetId) ?? false), isFalse);
+      expect(await MediaAssetStore.instance.read(assetId), orderedEquals(bytes));
+      var pruneEntered = false;
+      AgendaStore.beforeMediaPruneForTesting = () async { pruneEntered = true; };
+      await stale.runMediaMaintenanceForTesting();
+      expect(pruneEntered, isTrue);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), isNot(contains(assetId)));
+      expect(await MediaAssetStore.instance.read(assetId), isNull);
+    } finally {
+      AgendaStore.beforeMediaPruneForTesting = null;
+      stale.dispose(); writer.dispose();
+    }
+  });
+
+  test('ordinary media writers queue behind restore and each other', () async {
+    final fixture = await newSyntheticPhotoArchive();
+    final stale = AgendaStore();
+    final receiver = AgendaStore();
+    final reopened = AgendaStore();
+    final gcEntered = Completer<void>();
+    final releaseGc = Completer<void>();
+    final firstHolding = Completer<void>();
+    final releaseFirst = Completer<void>();
+    final firstDate = DateTime(2026, 9, 28);
+    final secondDate = DateTime(2026, 9, 29);
+    final firstBytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 31 + 1) % 251));
+    final secondBytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 37 + 2) % 251));
+    Future<void>? maintenance;
+    Future<void>? restore;
+    Future<void>? first;
+    Future<void>? second;
+    late String firstId;
+    late String secondId;
+    try {
+      await stale.load();
+      await receiver.load();
+      AgendaStore.beforeMediaPruneForTesting = () {
+        if (!gcEntered.isCompleted) gcEntered.complete();
+        return releaseGc.future;
+      };
+      maintenance = stale.runMediaMaintenanceForTesting();
+      await gcEntered.future.timeout(const Duration(seconds: 10));
+      restore = receiver.restoreBackupZip(fixture.zip, merge: false);
+      var firstEntered = false;
+      first = receiver.withDiaryMediaTransaction((put) async {
+        firstEntered = true;
+        expect(LocalStateStore.instance.getString('backup_restore_transaction_v1'), isNull);
+        expect(receiver.journal(DateTime(2026, 9, 24)).blocks.single.mediaAssetId, fixture.assetId);
+        expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(fixture.assetId));
+        firstId = await put(firstBytes);
+        firstHolding.complete();
+        await releaseFirst.future;
+        await receiver.saveJournal(firstDate, DayJournal(blocks: [
+          DiaryBlock(id: 'queued-first-voice', type: DiaryBlockType.voice,
+            createdAt: firstDate, mediaAssetId: firstId),
+        ]));
+      });
+      expect(firstEntered, isFalse);
+      releaseGc.complete();
+      await maintenance;
+      await restore;
+      await firstHolding.future.timeout(const Duration(seconds: 10));
+      var secondEntered = false;
+      second = receiver.withDiaryMediaTransaction((put) async {
+        secondEntered = true;
+        expect(receiver.journal(firstDate).blocks.single.mediaAssetId, firstId);
+        expect(LocalStateStore.instance.getKeys().any((key) =>
+          LocalStateStore.instance.getString(key)?.contains(firstId) ?? false), isTrue);
+        secondId = await put(secondBytes);
+        await receiver.saveJournal(secondDate, DayJournal(blocks: [
+          DiaryBlock(id: 'queued-second-voice', type: DiaryBlockType.voice,
+            createdAt: secondDate, mediaAssetId: secondId),
+        ]));
+      });
+      expect(secondEntered, isFalse);
+      await expectLater(receiver.restoreBackupZip(fixture.zip, merge: false),
+          throwsA(isA<StateError>().having((e) => e.message, 'message', 'backup_restore_in_progress')));
+      releaseFirst.complete();
+      await first;
+      await second;
+      expect(secondEntered, isTrue);
+      await reopened.load();
+      expect(reopened.journal(firstDate).blocks.single.mediaAssetId, firstId);
+      expect(reopened.journal(secondDate).blocks.single.mediaAssetId, secondId);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), containsAll([fixture.assetId, firstId, secondId]));
+      expect(await MediaAssetStore.instance.read(firstId), orderedEquals(firstBytes));
+      expect(await MediaAssetStore.instance.read(secondId), orderedEquals(secondBytes));
+    } finally {
+      if (!releaseGc.isCompleted) releaseGc.complete();
+      if (!releaseFirst.isCompleted) releaseFirst.complete();
+      try {
+        if (maintenance != null) await maintenance;
+        if (restore != null) await restore;
+        if (first != null) await first;
+        if (second != null) await second;
+      } finally {
+        AgendaStore.beforeMediaPruneForTesting = null;
+        stale.dispose(); receiver.dispose(); reopened.dispose();
+      }
+    }
+  });
+
   test('invalid backup is rejected before restore', () {
     final store = AgendaStore();
 
