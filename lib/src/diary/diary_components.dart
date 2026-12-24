@@ -1978,18 +1978,17 @@ class _DiaryMemoryCardState extends State<DiaryMemoryCard> {
   }
 
   Future<void> _openSketch([DiaryBlock? existing]) async {
-    final guard = Cap0160TagEditGuard(widget.store);
-    if (!guard.isCurrent) return;
+    final store = widget.store;
+    final date = widget.date;
+    final guard = Cap0160TagEditGuard(store);
+    bool current() => _isDiaryMediaEditCurrent(store, date, guard);
+    if (!current()) return;
     final board = existing?.isPersonalVisionBoard == true;
     final initialPages = existing?.pages.isNotEmpty == true
         ? existing!.pages
-        : [
-            DiarySketchPage(
-              id: const Uuid().v4(),
-            ),
-          ];
+        : [DiarySketchPage(id: const Uuid().v4())];
 
-    final pages = await Navigator.push<List<DiarySketchPage>>(
+    await Navigator.push<List<DiarySketchPage>>(
       context,
       MaterialPageRoute(
         builder: (_) => DiarySketchbookScreen(
@@ -1997,48 +1996,66 @@ class _DiaryMemoryCardState extends State<DiaryMemoryCard> {
           visionBoardMode: board,
           onDraftMediaReleased: () {
             if (guard.isCurrent) {
-              widget.store._scheduleMediaMaintenance(
+              store._scheduleMediaMaintenance(
                 delay: const Duration(seconds: 12),
               );
             }
           },
-          onSavePages: board
-              ? (updated) => saveExistingPrivateVisionBoard(
-                    widget.store, widget.date, existing!, updated,
-                    scopeGuard: guard,
-                  )
-              : null,
+          onSavePages: (updated) async {
+            if (!current() || updated.isEmpty) return false;
+            if (board) {
+              return saveExistingPrivateVisionBoard(
+                store, date, existing!, updated, scopeGuard: guard,
+              );
+            }
+            // Commit inside the editor's existing shared lease, before pop.
+            // Missing draft media must not create an apparently valid sketch.
+            for (final page in updated) {
+              for (final image in page.imageElements) {
+                if (image.mediaAssetId.isNotEmpty) {
+                  if (await MediaAssetStore.instance.read(image.mediaAssetId) ==
+                      null) {
+                    return false;
+                  }
+                } else if (image.imageBase64.isNotEmpty) {
+                  try {
+                    base64Decode(image.imageBase64);
+                  } catch (_) {
+                    return false;
+                  }
+                } else {
+                  return false;
+                }
+                if (!current()) return false;
+              }
+            }
+            if (!current()) return false;
+            final journal = store.journal(date);
+            final blocks = [...journal.blocks];
+            if (existing == null) {
+              blocks.add(DiaryBlock(
+                id: const Uuid().v4(),
+                type: DiaryBlockType.sketch,
+                createdAt: DateTime.now(),
+                pages: updated,
+              ));
+            } else {
+              final index = blocks.indexWhere((block) => block.id == existing.id);
+              if (index < 0 || !identical(blocks[index], existing)) return false;
+              blocks[index] = existing.copyWith(pages: updated);
+            }
+            try {
+              await store.saveJournal(
+                date, journal.copyWith(blocks: blocks), scopeGuard: guard,
+              );
+              return current();
+            } on Cap0160ScopeChanged {
+              return false;
+            }
+          },
         ),
       ),
     );
-    // Saved Vision Boards commit inside the editor's guarded callback,
-    // so failed writes leave their draft open and never report success.
-    if (board || pages == null || pages.isEmpty || !guard.isCurrent) return;
-
-    final current = widget.store.journal(widget.date);
-    final blocks = [...current.blocks];
-    if (existing == null) {
-      blocks.add(
-        DiaryBlock(
-          id: const Uuid().v4(),
-          type: DiaryBlockType.sketch,
-          createdAt: DateTime.now(),
-          pages: pages,
-        ),
-      );
-    } else {
-      final index = blocks.indexWhere((block) => block.id == existing.id);
-      if (index < 0 || !identical(blocks[index], existing)) return;
-      blocks[index] = existing.copyWith(pages: pages);
-    }
-    try {
-      await widget.store.saveJournal(
-        widget.date, current.copyWith(blocks: blocks),
-        scopeGuard: guard,
-      );
-    } on Cap0160ScopeChanged {
-      // Reject an editor returning after account transition.
-    }
   }
 
   Future<void> _editPeople(DiaryBlock block) async {
