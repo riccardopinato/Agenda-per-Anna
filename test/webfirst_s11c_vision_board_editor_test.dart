@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:agenda_per_anna/main.dart';
 import 'package:agenda_per_anna/local_state_store.dart';
@@ -122,6 +123,83 @@ void main() {
       store, day, source, editedPages, scopeGuard: guard,
     ), isFalse);
     store.dispose();
+  });
+
+  test('saved vision board survives earlier stale GC when draft is released', () async {
+    final stale = AgendaStore();
+    final store = AgendaStore();
+    final reopened = AgendaStore();
+    final entered = Completer<void>();
+    final releaseGc = Completer<void>();
+    final day = DateTime(2026, 11, 12);
+    final bytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 41 + 3) % 251));
+    Future<void>? maintenance;
+    Future<bool>? write;
+    String? retained;
+    var released = false;
+    try {
+      await stale.load();
+      await store.load();
+      await store.continueWithoutAccount();
+      final assetId = await MediaAssetStore.instance.putForDraft(bytes);
+      retained = assetId;
+      expect(MediaAssetStore.instance.isDraftMediaRetained(assetId), isTrue);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(assetId));
+      final draft = VisionBoardFoundation.draft(
+        visionBoardPresetsFor(const AnnaStrings('en'))[0], createdAt: day,
+      );
+      final page = draft.pages.single.copyWith(imageElements: [
+        DiarySketchImageElement(id: 'stale-gc-board-photo', mediaAssetId: assetId,
+          x: .1, y: .1),
+      ]);
+      final guard = Cap0160TagEditGuard(store);
+      AgendaStore.beforeMediaPruneForTesting = () {
+        if (!entered.isCompleted) entered.complete();
+        return releaseGc.future;
+      };
+      maintenance = stale.runMediaMaintenanceForTesting();
+      await entered.future.timeout(const Duration(seconds: 10));
+      var saveEntered = false;
+      write = AgendaStore.commitDiaryDraft(() async {
+        saveEntered = true;
+        return VisionBoardFoundation.saveDraft(store, day,
+          draft.copyWith(pages: [page]), scopeGuard: guard);
+      }).then((ok) {
+        if (ok) {
+          // Same ordering as editor: durable save succeeded, then route disposes.
+          MediaAssetStore.instance.releaseDraftMedia(assetId);
+          released = true;
+        }
+        return ok;
+      });
+      final enteredBeforeGcRelease = saveEntered;
+      if (enteredBeforeGcRelease) {
+        expect(await write, isTrue);
+        expect(store.journal(day).blocks.single.pages.single.imageElements.single.mediaAssetId, assetId);
+        expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(assetId));
+      }
+      releaseGc.complete();
+      await maintenance;
+      expect(await write, isTrue);
+      // Physical simulated backend list, not cached read alone.
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(assetId));
+      expect(await MediaAssetStore.instance.read(assetId), orderedEquals(bytes));
+      expect(enteredBeforeGcRelease, isFalse);
+      expect(MediaAssetStore.instance.isDraftMediaRetained(assetId), isFalse);
+      await reopened.load();
+      expect(reopened.journal(day).blocks.single.pages.single.imageElements.single.mediaAssetId, assetId);
+      expect(await MediaAssetStore.instance.listStoredAssetIds(), contains(assetId));
+    } finally {
+      if (!releaseGc.isCompleted) releaseGc.complete();
+      try {
+        if (maintenance != null) await maintenance;
+        if (write != null) await write;
+      } finally {
+        if (!released && retained != null) MediaAssetStore.instance.releaseDraftMedia(retained);
+        AgendaStore.beforeMediaPruneForTesting = null;
+        stale.dispose(); store.dispose(); reopened.dispose();
+      }
+    }
   });
 
   test('editor write rejects A→B→A and shared-only transitions', () async {

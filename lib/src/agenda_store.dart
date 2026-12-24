@@ -3150,6 +3150,9 @@ class AgendaStore extends ChangeNotifier {
   ) => _runExclusiveMediaMutation(
       () => writeAndSave(MediaAssetStore.instance.put), isRestore: false);
 
+  // Test seam: preserve the previous direct editor callback behavior.
+  static Future<bool> commitDiaryDraft(Future<bool> Function() save) => save();
+
   Future<void> saveJournal(DateTime date, DayJournal journal, {
     Cap0160TagEditGuard? scopeGuard,
   }) async {
