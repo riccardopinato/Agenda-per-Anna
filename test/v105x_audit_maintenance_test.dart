@@ -114,6 +114,60 @@ void main() {
     store.dispose();
   });
 
+  testWidgets('classic sketch save failure keeps pages for a durable retry',
+      (tester) async {
+    final store = AgendaStore();
+    final day = DateTime(2026, 10, 28);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 900);
+    addTearDown(() {
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetPhysicalSize();
+    });
+    try {
+      await tester.runAsync(() => initializeDateFormatting('en'));
+      await tester.runAsync(store.load);
+      await tester.runAsync(store.continueWithoutAccount);
+      await tester.pumpWidget(MaterialApp(
+        locale: const Locale('en'),
+        home: Scaffold(body: SingleChildScrollView(
+          child: DiaryMemoryCard(store: store, date: day),
+        )),
+      ));
+      await tester.tap(find.byIcon(Icons.draw_outlined).first);
+      await tester.pumpAndSettle();
+      expect(find.byType(DiarySketchbookScreen), findsOneWidget);
+      expect(find.text('1/1'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('sketchbook-add-page')));
+      await tester.pumpAndSettle();
+      expect(find.text('2/2'), findsOneWidget);
+      expect(store.journal(day).blocks, isEmpty);
+
+      LocalStateStore.instance.failNextBatchForTesting();
+      await tester.tap(find.byIcon(Icons.check));
+      await tester.pumpAndSettle();
+      final saveException = tester.takeException();
+      expect(find.byType(DiarySketchbookScreen), findsOneWidget,
+          reason: 'Classic editor must not pop on failed commit: $saveException');
+      expect(saveException, isNull);
+      expect(find.text('2/2'), findsOneWidget);
+      expect(find.textContaining('Your draft is still open'), findsWidgets);
+      expect(store.journal(day).blocks, isEmpty);
+
+      await tester.tap(find.byIcon(Icons.check));
+      await tester.pumpAndSettle();
+      expect(find.byType(DiarySketchbookScreen), findsNothing);
+      expect(find.byType(DiaryMemoryCard), findsOneWidget);
+      expect(store.journal(day).blocks, hasLength(1));
+      expect(store.journal(day).blocks.single.type, DiaryBlockType.sketch);
+      expect(store.journal(day).blocks.single.pages, hasLength(2));
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      store.dispose();
+    }
+  });
+
   test('failed local journal batch rolls back RAM and the next save succeeds',
       () async {
     final store = AgendaStore();
