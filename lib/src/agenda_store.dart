@@ -1270,14 +1270,19 @@ class AgendaStore extends ChangeNotifier {
     );
 
     for (final key in prefs.getKeys()) {
-      if (key == _journalsKey || key == _trashKey) continue;
       final raw = prefs.getString(key);
       if (raw == null || !raw.contains('AssetId')) continue;
       try {
         _collectAssetIdsFromJson(jsonDecode(raw), referenced);
-      } catch (_) {}
+      } catch (_) {
+        return; // Cannot establish complete reference set; do not delete media.
+      }
     }
 
+    if (kDebugMode) {
+      final beforePrune = beforeMediaPruneForTesting;
+      if (beforePrune != null) await beforePrune();
+    }
     await MediaAssetStore.instance.prune(referenced);
   }
 
@@ -1291,12 +1296,30 @@ class AgendaStore extends ChangeNotifier {
     );
   }
 
+  @visibleForTesting
+  Future<void> runMediaMaintenanceForTesting() => _runMediaMaintenance();
+
+  @visibleForTesting
+  static Future<void> Function()? beforeMediaPruneForTesting;
+
   Future<void> _runMediaMaintenance() async {
+    if (_backupRestoreIdle != null || _mediaMaintenanceIdle != null) return;
+    final idle = Completer<void>();
+    _mediaMaintenanceIdle = idle;
     try {
       final prefs = await _localState();
+      // A durable pending marker remains recovery's responsibility.
+      if (prefs.getString(_backupRestoreTransactionKey) != null ||
+          prefs.corruptKeys.isNotEmpty ||
+          prefs.recoveredKeys.contains(_backupRestoreTransactionKey)) {
+        return;
+      }
       await _pruneUnreferencedMedia(prefs);
     } catch (_) {
       // Media maintenance is best-effort and must never block app startup.
+    } finally {
+      _mediaMaintenanceIdle = null;
+      idle.complete();
     }
   }
 
@@ -2220,6 +2243,10 @@ class AgendaStore extends ChangeNotifier {
   // Both storage singletons are shared across AgendaStore instances.
   // A concurrent restore must never recover the first one's marker.
   static Completer<void>? _backupRestoreIdle;
+  static Completer<void>? _mediaMaintenanceIdle;
+
+  @visibleForTesting
+  static void Function()? beforeBackupRestoreForTesting;
 
   static Future<void> _runExclusiveBackupRestore(
     Future<void> Function() restore,
@@ -2230,6 +2257,10 @@ class AgendaStore extends ChangeNotifier {
     final idle = Completer<void>();
     _backupRestoreIdle = idle;
     try {
+      // Claim restore first so new GC cannot enter; let existing GC finish.
+      final maintenance = _mediaMaintenanceIdle;
+      if (maintenance != null) await maintenance.future;
+      if (kDebugMode) beforeBackupRestoreForTesting?.call();
       await restore();
     } finally {
       _backupRestoreIdle = null;

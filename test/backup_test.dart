@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -97,12 +98,181 @@ void main() {
 
     expect(receiver.journal(DateTime(2026, 9, 21)).beautiful, 'First');
     final restarted = AgendaStore();
+    addTearDown(restarted.dispose);
     await restarted.load();
     expect(restarted.journal(DateTime(2026, 9, 21)).beautiful, 'First');
 
     // The same entry point can run again after the first is complete.
     await restarted.restoreBackup(secondJson, merge: false);
     expect(restarted.journal(DateTime(2026, 9, 21)).beautiful, 'Second');
+  });
+
+  Future<({Uint8List zip, Uint8List bytes, String assetId})>
+      newSyntheticPhotoArchive() async {
+    final bytes = Uint8List.fromList(
+      List<int>.generate(128, (index) => (index * 17 + 3) % 251),
+    );
+    final assetId = await MediaAssetStore.instance.put(bytes);
+    final source = AgendaStore();
+    try {
+      source.journals['2026-09-24'] = DayJournal(
+        blocks: [
+          DiaryBlock(
+            id: 'restore-gc-photo',
+            type: DiaryBlockType.photo,
+            createdAt: DateTime(2026, 9, 24),
+            text: 'synthetic image',
+            mediaAssetId: assetId,
+            mediaThumbnailAssetId: assetId,
+          ),
+        ],
+      );
+      final zip = await source.createBackupZip();
+      await MediaAssetStore.instance.resetForTesting();
+      return (zip: zip, bytes: bytes, assetId: assetId);
+    } finally {
+      source.dispose();
+    }
+  }
+
+  test('stale maintenance preserves media committed by another store',
+      () async {
+    final fixture = await newSyntheticPhotoArchive();
+    final stale = AgendaStore();
+    final receiver = AgendaStore();
+    final reopened = AgendaStore();
+    try {
+      await stale.load();
+      expect(stale.journal(DateTime(2026, 9, 24)).blocks, isEmpty);
+      await receiver.restoreBackupZip(fixture.zip, merge: false);
+      expect(LocalStateStore.instance.getString('journals_v1'),
+          contains(fixture.assetId));
+      // Remove the independent queue reference so this test isolates durable journals.
+      await LocalStateStore.instance.remove('cloud_sync_queue_v1');
+      expect(LocalStateStore.instance.getKeys().where((key) =>
+          key != 'journals_v1' &&
+          (LocalStateStore.instance.getString(key)?.contains(fixture.assetId) ?? false)),
+          isEmpty);
+      expect(stale.journal(DateTime(2026, 9, 24)).blocks, isEmpty);
+      await stale.runMediaMaintenanceForTesting();
+      expect(await MediaAssetStore.instance.read(fixture.assetId),
+          orderedEquals(fixture.bytes));
+      await reopened.load();
+      expect(reopened.journal(DateTime(2026, 9, 24)).blocks.single.mediaAssetId,
+          fixture.assetId);
+      expect(await MediaAssetStore.instance.read(fixture.assetId),
+          orderedEquals(fixture.bytes));
+    } finally {
+      stale.dispose(); receiver.dispose(); reopened.dispose();
+    }
+  });
+
+  test('media maintenance does not disturb an interrupted restore marker',
+      () async {
+    final fixture = await newSyntheticPhotoArchive();
+    final stale = AgendaStore();
+    final receiver = AgendaStore();
+    final reopened = AgendaStore();
+    try {
+      await stale.load();
+      AgendaStore.restoreFailurePhaseForTesting = 'crash_after_media_promotion';
+      await expectLater(
+        receiver.restoreBackupZip(fixture.zip, merge: false),
+        throwsA(predicate((Object? error) =>
+            error.toString().contains('crash_after_media_promotion'))),
+      );
+      AgendaStore.restoreFailurePhaseForTesting = null;
+      final marker = LocalStateStore.instance.getString('backup_restore_transaction_v1');
+      expect(marker, isNotNull);
+      expect((jsonDecode(marker!) as Map)['phase'], 'canonical_media_ready');
+      expect(await MediaAssetStore.instance.read(fixture.assetId),
+          orderedEquals(fixture.bytes));
+      await stale.runMediaMaintenanceForTesting();
+      expect(LocalStateStore.instance.getString('backup_restore_transaction_v1'), marker);
+      expect(await MediaAssetStore.instance.read(fixture.assetId), orderedEquals(fixture.bytes));
+      await reopened.load();
+      expect(LocalStateStore.instance.getString('backup_restore_transaction_v1'), isNull);
+      expect(await MediaAssetStore.instance.read(fixture.assetId), isNull);
+      expect(reopened.journal(DateTime(2026, 9, 24)).blocks, isEmpty);
+    } finally {
+      AgendaStore.restoreFailurePhaseForTesting = null;
+      stale.dispose(); receiver.dispose(); reopened.dispose();
+    }
+  });
+
+  test('maintenance does not enter pruning while a restore is active', () async {
+    final fixture = await newSyntheticPhotoArchive();
+    final stale = AgendaStore();
+    final receiver = AgendaStore();
+    try {
+      await stale.load();
+      var pruneEntered = false;
+      AgendaStore.beforeMediaPruneForTesting = () async { pruneEntered = true; };
+      final restore = receiver.restoreBackupZip(fixture.zip, merge: false);
+      try {
+        await stale.runMediaMaintenanceForTesting();
+        expect(pruneEntered, isFalse);
+      } finally { await restore; }
+      expect(await MediaAssetStore.instance.read(fixture.assetId), orderedEquals(fixture.bytes));
+    } finally {
+      AgendaStore.beforeMediaPruneForTesting = null;
+      stale.dispose(); receiver.dispose();
+    }
+  });
+
+  test('restore serializes after already-running media maintenance', () async {
+    final fixture = await newSyntheticPhotoArchive();
+    final stale = AgendaStore();
+    final receiver = AgendaStore();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    Future<void>? maintenance;
+    Future<void>? restore;
+    try {
+      await stale.load();
+      AgendaStore.beforeMediaPruneForTesting = () {
+        if (!entered.isCompleted) entered.complete();
+        return release.future;
+      };
+      maintenance = stale.runMediaMaintenanceForTesting();
+      await entered.future.timeout(const Duration(seconds: 10));
+      var restoreEntered = false;
+      AgendaStore.beforeBackupRestoreForTesting = () { restoreEntered = true; };
+      restore = receiver.restoreBackupZip(fixture.zip, merge: false);
+      expect(restoreEntered, isFalse);
+      expect(LocalStateStore.instance.getString('backup_restore_transaction_v1'), isNull);
+      release.complete();
+      await maintenance;
+      await restore;
+      expect(restoreEntered, isTrue);
+      expect(await MediaAssetStore.instance.read(fixture.assetId), orderedEquals(fixture.bytes));
+    } finally {
+      if (!release.isCompleted) release.complete();
+      try {
+        if (maintenance != null) await maintenance;
+        if (restore != null) await restore;
+      } finally {
+        AgendaStore.beforeBackupRestoreForTesting = null;
+        AgendaStore.beforeMediaPruneForTesting = null;
+        stale.dispose(); receiver.dispose();
+      }
+    }
+  });
+
+  test('invalid persisted reference JSON prevents media pruning', () async {
+    final fixture = await newSyntheticPhotoArchive();
+    final stale = AgendaStore();
+    try {
+      await stale.load();
+      await MediaAssetStore.instance.put(fixture.bytes);
+      await LocalStateStore.instance.setString(
+        'journals_v1', '{"mediaAssetId":"${fixture.assetId}"',
+      );
+      await stale.runMediaMaintenanceForTesting();
+      expect(await MediaAssetStore.instance.read(fixture.assetId), orderedEquals(fixture.bytes));
+    } finally {
+      stale.dispose();
+    }
   });
 
   test('invalid backup is rejected before restore', () {
