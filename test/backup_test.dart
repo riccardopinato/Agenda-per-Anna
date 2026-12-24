@@ -265,11 +265,22 @@ void main() {
     try {
       await stale.load();
       await MediaAssetStore.instance.put(fixture.bytes);
-      await LocalStateStore.instance.setString(
-        'journals_v1', '{"mediaAssetId":"${fixture.assetId}"',
-      );
-      await stale.runMediaMaintenanceForTesting();
-      expect(await MediaAssetStore.instance.read(fixture.assetId), orderedEquals(fixture.bytes));
+      final malformedReferences = <(String, String)>[
+        ('journals_v1', '{"mediaAssetId":"${fixture.assetId}"'),
+        ('journals_v1', '{'),
+        ('trash_v1', '['),
+        ('journals_v1', '[]'),
+        ('trash_v1', '{}'),
+      ];
+      for (final (key, value) in malformedReferences) {
+        // Keep the other authoritative key valid to isolate each scenario.
+        await LocalStateStore.instance.setString('journals_v1', '{}');
+        await LocalStateStore.instance.setString('trash_v1', '[]');
+        await LocalStateStore.instance.setString(key, value);
+        await stale.runMediaMaintenanceForTesting();
+        expect(await MediaAssetStore.instance.read(fixture.assetId),
+            orderedEquals(fixture.bytes), reason: 'Unreadable $key: $value');
+      }
     } finally {
       stale.dispose();
     }
