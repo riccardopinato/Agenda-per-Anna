@@ -1787,7 +1787,7 @@ class _DiarySketchbookScreenState extends State<DiarySketchbookScreen> {
         selectedImageIds.isNotEmpty;
 
     return PopScope<List<DiarySketchPage>>(
-      canPop: !widget.visionBoardMode,
+      canPop: !widget.visionBoardMode && !_savingSketch,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop && widget.visionBoardMode) {
           unawaited(_requestDiscard());
