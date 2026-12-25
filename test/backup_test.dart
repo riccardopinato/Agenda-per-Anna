@@ -286,6 +286,91 @@ void main() {
     }
   });
 
+  test('draft image acquisition waits for earlier GC and retains until release', () async {
+    final stale = AgendaStore();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final media = MediaAssetStore.instance;
+    final bytes = Uint8List.fromList(List<int>.generate(128, (i) => (i * 31 + 9) % 251));
+    final expectedId = media.contentAssetId(bytes);
+    Future<void>? maintenance;
+    Future<String>? acquisition;
+    String? acquiredId;
+    try {
+      await stale.load();
+      // The old GC has an unreferenced asset with the same content.
+      expect(await media.put(bytes), expectedId);
+      AgendaStore.beforeMediaPruneForTesting = () {
+        if (!entered.isCompleted) entered.complete();
+        return release.future;
+      };
+      maintenance = stale.runMediaMaintenanceForTesting();
+      await entered.future.timeout(const Duration(seconds: 10));
+
+      acquisition = AgendaStore.retainDiaryDraftMedia(bytes);
+      // A direct putForDraft claims a retain synchronously before writing.
+      // It must not enter the backend while the earlier GC owns deletion.
+      final retainedBeforeGcReleased = media.isDraftMediaRetained(expectedId);
+      release.complete();
+      await maintenance;
+      acquiredId = await acquisition;
+      expect(retainedBeforeGcReleased, isFalse);
+      expect(acquiredId, expectedId);
+      expect(media.isDraftMediaRetained(expectedId), isTrue);
+      expect(await media.listStoredAssetIds(), contains(expectedId));
+      expect(await media.read(expectedId), orderedEquals(bytes));
+
+      AgendaStore.beforeMediaPruneForTesting = null;
+      await stale.runMediaMaintenanceForTesting();
+      expect(await media.listStoredAssetIds(), contains(expectedId));
+      media.releaseDraftMedia(acquiredId);
+      acquiredId = null;
+      expect(media.isDraftMediaRetained(expectedId), isFalse);
+      await stale.runMediaMaintenanceForTesting();
+      expect(await media.listStoredAssetIds(), isNot(contains(expectedId)));
+    } finally {
+      if (!release.isCompleted) release.complete();
+      try {
+        if (maintenance != null) await maintenance;
+        if (acquisition != null) await acquisition;
+      } finally {
+        if (acquiredId != null) media.releaseDraftMedia(acquiredId);
+        AgendaStore.beforeMediaPruneForTesting = null;
+        stale.dispose();
+      }
+    }
+  });
+
+  test('failed draft acquisition releases the retain and existing GC lease', () async {
+    final stale = AgendaStore();
+    final media = MediaAssetStore.instance;
+    final invalid = Uint8List(0);
+    final invalidId = media.contentAssetId(invalid);
+    String? acquiredId;
+    try {
+      await stale.load();
+      await expectLater(
+        AgendaStore.retainDiaryDraftMedia(invalid),
+        throwsA(isA<ArgumentError>()),
+      );
+      expect(media.isDraftMediaRetained(invalidId), isFalse);
+
+      var pruneEntered = false;
+      AgendaStore.beforeMediaPruneForTesting = () async { pruneEntered = true; };
+      await stale.runMediaMaintenanceForTesting();
+      expect(pruneEntered, isTrue);
+
+      acquiredId = await AgendaStore.retainDiaryDraftMedia(Uint8List.fromList([17, 29, 43]))
+          .timeout(const Duration(seconds: 10));
+      expect(media.isDraftMediaRetained(acquiredId), isTrue);
+      expect(await media.listStoredAssetIds(), contains(acquiredId));
+    } finally {
+      if (acquiredId != null) media.releaseDraftMedia(acquiredId);
+      AgendaStore.beforeMediaPruneForTesting = null;
+      stale.dispose();
+    }
+  });
+
   test('ordinary photo transaction survives an earlier GC deleting same content', () async {
     final stale = AgendaStore();
     final writer = AgendaStore();
