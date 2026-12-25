@@ -3150,9 +3150,16 @@ class AgendaStore extends ChangeNotifier {
   ) => _runExclusiveMediaMutation(
       () => writeAndSave(MediaAssetStore.instance.put), isRestore: false);
 
-  /// Stage an image for a diary editor; the editor releases its retain.
-  static Future<String> retainDiaryDraftMedia(Uint8List bytes) =>
-      MediaAssetStore.instance.putForDraft(bytes);
+  /// Stage and retain an editor image only after earlier GC/restore is idle.
+  /// Pickers run before this lease; the editor owns the retain on success.
+  static Future<String> retainDiaryDraftMedia(Uint8List bytes) async {
+    late String assetId;
+    await _runExclusiveMediaMutation(
+      () async { assetId = await MediaAssetStore.instance.putForDraft(bytes); },
+      isRestore: false,
+    );
+    return assetId;
+  }
 
   /// Commits retained editor pages only after any older GC has completed.
   /// The editor keeps its draft media until the callback has succeeded.
