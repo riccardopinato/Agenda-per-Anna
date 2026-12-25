@@ -144,6 +144,8 @@ extension RecurringLifeAgendaStore on AgendaStore {
       edited.date.month,
       edited.date.day,
     );
+    final scheduleChanged = editedDay != selectedDay ||
+        edited.recurrenceRule != selected.recurrenceRule;
     final baseDate = scope == RecurringEditScope.wholeSeries
         ? addCivilDays(
             series.first.date,
@@ -153,11 +155,15 @@ extension RecurringLifeAgendaStore on AgendaStore {
 
     for (final target in targets) {
       final relativeIndex = target.recurrenceIndex - baseIndex;
-      final targetDate = recurrenceDateForRule(
-        baseDate,
-        edited.recurrenceRule,
-        relativeIndex,
-      );
+      // A metadata-only edit must not re-anchor materialized occurrences
+      // (e.g. Jan 31 -> Feb 28 -> Mar 31) or undo a prior scoped move.
+      final targetDate = scheduleChanged
+          ? recurrenceDateForRule(
+              baseDate,
+              edited.recurrenceRule,
+              relativeIndex,
+            )
+          : target.date;
       await upsert(
         target.copyWith(
           title: edited.title,

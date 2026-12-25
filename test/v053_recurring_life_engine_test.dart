@@ -225,6 +225,61 @@ void main() {
     });
   }
 
+  for (final scope in [
+    RecurringEditScope.thisAndFuture,
+    RecurringEditScope.wholeSeries,
+  ]) {
+    test('metadata-only $scope preserves materialized dates', () async {
+      final store = AgendaStore();
+      await store.load();
+
+      await store.createRecurringSeries(
+        template: AgendaItem(
+          id: 'first',
+          title: 'Monthly',
+          note: '',
+          date: DateTime(2027, 1, 31),
+          type: ItemType.task,
+        ),
+        rule: RecurrenceRule.monthly,
+        count: 4,
+      );
+      final initial = store.recurrenceSeriesFor(store.items.first);
+      if (scope == RecurringEditScope.wholeSeries) {
+        // A prior scoped move can make the earlier and later anchors differ.
+        await store.updateRecurringOccurrence(
+          initial[2].copyWith(date: DateTime(2027, 3, 29)),
+          scope: RecurringEditScope.thisAndFuture,
+        );
+      }
+      final before = store.recurrenceSeriesFor(store.items.first);
+      final dates = before.map((item) => item.date).toList();
+      final ids = before.map((item) => item.id).toList();
+      final done = before.map((item) => item.done).toList();
+      await store.updateRecurringOccurrence(
+        before[1].copyWith(title: 'New title'),
+        scope: scope,
+      );
+
+      void verify(AgendaStore candidate) {
+        final series = candidate.recurrenceSeriesFor(candidate.items.first);
+        expect(series.map((item) => item.date), dates);
+        expect(series.map((item) => item.id), ids);
+        expect(series.map((item) => item.done), done);
+        expect(series.first.title,
+            scope == RecurringEditScope.wholeSeries ? 'New title' : 'Monthly');
+        expect(series.skip(1).every((item) => item.title == 'New title'), isTrue);
+      }
+
+      verify(store);
+      store.dispose();
+      final reloaded = AgendaStore();
+      await reloaded.load();
+      verify(reloaded);
+      reloaded.dispose();
+    });
+  }
+
   test('future-series delete reuses Trash lifecycle', () async {
     final store = AgendaStore();
     await store.load();
