@@ -1179,7 +1179,7 @@ class _DiarySketchbookScreenState extends State<DiarySketchbookScreen> {
       );
       if (imageBytes == null || !mounted || _savingSketch) return;
       final mediaAssetId =
-          await MediaAssetStore.instance.putForDraft(imageBytes);
+          await AgendaStore.retainDiaryDraftMedia(imageBytes);
       if (!mounted || _savingSketch) {
         MediaAssetStore.instance.releaseDraftMedia(mediaAssetId);
         widget.onDraftMediaReleased?.call();
