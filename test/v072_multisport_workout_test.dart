@@ -97,7 +97,7 @@ void main() {
       name: 'Strength',
       sport: WorkoutSport.gym,
       exercises: [
-        WorkoutExercise(
+        const WorkoutExercise(
           id: 'exact-exercise',
           name: 'Squat',
           sets: 5,
@@ -105,7 +105,7 @@ void main() {
           loadKg: 80.125,
           note: 'Pause at bottom',
         ),
-        WorkoutExercise(id: 'warmup', name: 'Warmup', reps: '10'),
+        const WorkoutExercise(id: 'warmup', name: 'Warmup', reps: '10'),
       ],
       createdAt: DateTime(2026, 9, 28),
       updatedAt: DateTime(2026, 9, 28),
