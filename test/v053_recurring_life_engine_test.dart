@@ -366,6 +366,43 @@ void main() {
     });
   }
 
+  test('committed reminder reconciliation continues after a failed occurrence',
+      () async {
+    final occurrences = List.generate(3, (index) => AgendaItem(
+      id: 'r$index', title: 'Monthly', note: '',
+      date: DateTime(2027, 1, index + 1), type: ItemType.task,
+    ));
+    final calls = <String>[];
+    await reconcileCommittedRecurringReminders(
+      occurrences: occurrences,
+      isCurrent: () => true,
+      synchronize: (item) async {
+        calls.add(item.id);
+        if (item.id == 'r0') throw StateError('synthetic reminder failure');
+      },
+    );
+    expect(calls, ['r0', 'r1', 'r2']);
+  });
+
+  test('committed reminder loop does not start more work after scope changes',
+      () async {
+    final occurrences = List.generate(3, (index) => AgendaItem(
+      id: 'r$index', title: 'Monthly', note: '',
+      date: DateTime(2027, 1, index + 1), type: ItemType.task,
+    ));
+    final calls = <String>[];
+    var current = true;
+    await reconcileCommittedRecurringReminders(
+      occurrences: occurrences,
+      isCurrent: () => current,
+      synchronize: (item) async {
+        calls.add(item.id);
+        current = false;
+      },
+    );
+    expect(calls, ['r0']);
+  });
+
   test('future-series delete reuses Trash lifecycle', () async {
     final store = AgendaStore();
     await store.load();
