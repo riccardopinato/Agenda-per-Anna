@@ -33,6 +33,34 @@ DateTime recurrenceDateForRule(
   }
 }
 
+// Persistence is already committed before reminder reconciliation starts.
+Future<void> reconcileCommittedRecurringReminders({
+  required Iterable<AgendaItem> occurrences,
+  required bool Function() isCurrent,
+  required Future<void> Function(AgendaItem) synchronize,
+}) async {
+  for (final occurrence in occurrences) {
+    if (!isCurrent()) return;
+    try {
+      await synchronize(occurrence);
+    } catch (error) {
+      debugPrint('Recurring reminder reconciliation unavailable: ${error.runtimeType}');
+    }
+  }
+}
+
+// Reuse the canonical queued mutation guard without imposing tag-editor-only
+// entry or UI filter restrictions on existing agenda persistence callers.
+class _RecurringAccountGuard extends Cap0160TagEditGuard {
+  _RecurringAccountGuard(super.store);
+
+  @override
+  bool get isCurrent =>
+      store.activeAccountId == accountId &&
+      store.accountScopeEpoch == epoch &&
+      !store._accountScopeTransitioning;
+}
+
 extension RecurringLifeAgendaStore on AgendaStore {
   List<AgendaItem> recurrenceSeriesFor(AgendaItem item) {
     final seriesId = item.recurrenceSeriesId;
@@ -59,6 +87,7 @@ extension RecurringLifeAgendaStore on AgendaStore {
     final safeCount = count.clamp(2, 60).toInt();
     final seriesId = template.recurrenceSeriesId ?? const Uuid().v4();
 
+    final occurrences = <AgendaItem>[];
     for (var index = 0; index < safeCount; index++) {
       final occurrence = template.copyWith(
         date: recurrenceDateForRule(template.date, rule, index),
@@ -89,8 +118,76 @@ extension RecurringLifeAgendaStore on AgendaStore {
               recurrenceIndex: occurrence.recurrenceIndex,
               recurrenceCount: occurrence.recurrenceCount,
             );
-      await upsert(withIdentity);
+      occurrences.add(withIdentity);
     }
+
+    await _persistRecurringBatch(occurrences);
+  }
+
+  /// Materialized creation and scoped updates share the canonical batch
+  /// transaction. A later per-item failure cannot leave a split series.
+  Future<void> _persistRecurringBatch(List<AgendaItem> occurrences) async {
+    if (occurrences.isEmpty) return;
+    if (_accountScopeTransitioning ||
+        _unreadableStorageKeys.contains(AgendaStore._itemsKey)) {
+      throw StateError('recurring_agenda_storage_unavailable');
+    }
+    final guard = _RecurringAccountGuard(this);
+    bool sameScope() => guard.isCurrent;
+    final previous = <String, AgendaItem?>{};
+    for (final occurrence in occurrences) {
+      final index = items.indexWhere((item) => item.id == occurrence.id);
+      previous[occurrence.id] = index < 0 ? null : items[index];
+      if (index < 0) {
+        items.add(occurrence);
+      } else {
+        items[index] = occurrence;
+      }
+    }
+    _invalidateDayIndex();
+    void rollbackProjection() {
+      // Match the canonical single-item rollback: preserve newer edits.
+      // Scope rejection invokes this before releasing the mutation queue.
+      var changed = false;
+      for (final occurrence in occurrences) {
+        final index = items.indexWhere((item) => item.id == occurrence.id);
+        if (index < 0 || !identical(items[index], occurrence)) continue;
+        final prior = previous[occurrence.id];
+        if (prior == null) {
+          items.removeAt(index);
+        } else {
+          items[index] = prior;
+        }
+        changed = true;
+      }
+      if (changed) {
+        _invalidateDayIndex();
+        if (sameScope()) _notifyAgendaChanged();
+      }
+    }
+
+    try {
+      await _persistEntityMutations([
+        for (final occurrence in occurrences)
+          (
+            type: 'item',
+            id: occurrence.id,
+            payload: occurrence.toJson(),
+            deleted: false,
+          ),
+      ], scopeGuard: guard, onScopeRejected: rollbackProjection);
+    } catch (_) {
+      rollbackProjection();
+      rethrow;
+    }
+    // A provider or local reminder bookkeeping failure must not make
+    // a committed series appear unsaved and invite a duplicate retry.
+    await reconcileCommittedRecurringReminders(
+      occurrences: occurrences,
+      isCurrent: sameScope,
+      synchronize: (item) => _syncReminders(item),
+    );
+    if (sameScope()) _notifyAgendaChanged();
   }
 
   Future<void> updateRecurringOccurrence(
@@ -144,6 +241,8 @@ extension RecurringLifeAgendaStore on AgendaStore {
       edited.date.month,
       edited.date.day,
     );
+    final scheduleChanged = editedDay != selectedDay ||
+        edited.recurrenceRule != selected.recurrenceRule;
     final baseDate = scope == RecurringEditScope.wholeSeries
         ? addCivilDays(
             series.first.date,
@@ -151,14 +250,19 @@ extension RecurringLifeAgendaStore on AgendaStore {
           )
         : edited.date;
 
+    final occurrences = <AgendaItem>[];
     for (final target in targets) {
       final relativeIndex = target.recurrenceIndex - baseIndex;
-      final targetDate = recurrenceDateForRule(
-        baseDate,
-        edited.recurrenceRule,
-        relativeIndex,
-      );
-      await upsert(
+      // A metadata-only edit must not re-anchor materialized occurrences
+      // (e.g. Jan 31 -> Feb 28 -> Mar 31) or undo a prior scoped move.
+      final targetDate = scheduleChanged
+          ? recurrenceDateForRule(
+              baseDate,
+              edited.recurrenceRule,
+              relativeIndex,
+            )
+          : target.date;
+      occurrences.add(
         target.copyWith(
           title: edited.title,
           note: edited.note,
@@ -178,6 +282,7 @@ extension RecurringLifeAgendaStore on AgendaStore {
         ),
       );
     }
+    await _persistRecurringBatch(occurrences);
   }
 
   Future<void> deleteRecurringOccurrence(

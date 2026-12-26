@@ -1291,6 +1291,9 @@ class AgendaStore extends ChangeNotifier {
       final beforePrune = beforeMediaPruneForTesting;
       if (beforePrune != null) await beforePrune();
     }
+    // A profile transition waits for this maintenance lease before changing
+    // either working data or the archive. Do not start a prune if requested.
+    if (_profileTransitionsInFlight != 0) return;
     await MediaAssetStore.instance.prune(referenced);
   }
 
@@ -1311,7 +1314,11 @@ class AgendaStore extends ChangeNotifier {
   static Future<void> Function()? beforeMediaPruneForTesting;
 
   Future<void> _runMediaMaintenance() async {
-    if (_backupRestoreIdle != null || _mediaMaintenanceIdle != null) return;
+    if (_backupRestoreIdle != null ||
+        _mediaMaintenanceIdle != null ||
+        _profileTransitionsInFlight != 0) {
+      return;
+    }
     final idle = Completer<void>();
     _mediaMaintenanceIdle = idle;
     try {
@@ -1319,8 +1326,17 @@ class AgendaStore extends ChangeNotifier {
       // A durable pending marker remains recovery's responsibility.
       if (prefs.getString(_backupRestoreTransactionKey) != null ||
           prefs.corruptKeys.isNotEmpty ||
-          prefs.recoveredKeys.contains(_backupRestoreTransactionKey)) {
+          prefs.recoveredKeys.contains(_backupRestoreTransactionKey) ||
+          prefs.recoveredKeys.contains(_accountProfilesKey)) {
         return;
+      }
+      // Archived account profiles contain nested JSON-encoded working data.
+      // The active-profile reference collector cannot prove all of those
+      // references. Retain media until a complete cross-profile GC exists.
+      final archived = prefs.getString(_accountProfilesKey);
+      if (archived != null) {
+        final profiles = jsonDecode(archived);
+        if (profiles is! Map || profiles.isNotEmpty) return;
       }
       await _pruneUnreferencedMedia(prefs);
     } catch (_) {
@@ -1732,7 +1748,11 @@ class AgendaStore extends ChangeNotifier {
     // Invalidate open private edit dialogs before switching profiles.
     _accountScopeEpoch++;
     _accountScopeTransitioning = true;
+    _profileTransitionsInFlight++;
     try {
+      // No archive/working-set change while an older GC holds its references.
+      final maintenance = _mediaMaintenanceIdle;
+      if (maintenance != null) await maintenance.future;
       // Drain already queued private writes before moving profile data.
       // CAP-0160 writers recheck their epoch after the queue and roll back
       // rejected projections before this barrier is released.
@@ -1790,6 +1810,7 @@ class AgendaStore extends ChangeNotifier {
       }
     } finally {
       _accountScopeTransitioning = false;
+      _profileTransitionsInFlight--;
     }
   }
 
@@ -1818,7 +1839,11 @@ class AgendaStore extends ChangeNotifier {
     // was selected; prevent any in-flight private tag write in that window.
     _accountScopeEpoch++;
     _accountScopeTransitioning = true;
+    _profileTransitionsInFlight++;
     try {
+      // No archive/working-set change while an older GC holds its references.
+      final maintenance = _mediaMaintenanceIdle;
+      if (maintenance != null) await maintenance.future;
       // Drain already queued private writes before moving profile data.
       // CAP-0160 writers recheck their epoch after the queue and roll back
       // rejected projections before this barrier is released.
@@ -1904,6 +1929,7 @@ class AgendaStore extends ChangeNotifier {
       }
     } finally {
       _accountScopeTransitioning = false;
+      _profileTransitionsInFlight--;
     }
   }
 
@@ -2252,6 +2278,9 @@ class AgendaStore extends ChangeNotifier {
   // A concurrent restore must never recover the first one's marker.
   static Completer<void>? _backupRestoreIdle;
   static Completer<void>? _mediaMaintenanceIdle;
+  // LocalStateStore and MediaAssetStore are singletons; guard profile switches
+  // across all AgendaStore instances, not just the visible store.
+  static int _profileTransitionsInFlight = 0;
 
   @visibleForTesting
   static void Function()? beforeBackupRestoreForTesting;
