@@ -8,13 +8,35 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  late AgendaStore store;
+  late AgendaItem existing;
   setUp(() async {
     await LocalStateStore.instance.resetForTesting();
     await MediaAssetStore.instance.resetForTesting();
     SharedPreferences.setMockInitialValues({});
+    // Bootstrap the store and its mutation tail outside Flutter FakeAsync,
+    // just as together_detail_account_epoch_test.dart does for profile switches.
+    store = AgendaStore();
+    await store.load();
+    await store.continueWithoutAccount();
+    await store.createRecurringSeries(
+      template: AgendaItem(
+        id: 'same-id',
+        title: 'Guest monthly',
+        note: '',
+        date: DateTime(2027, 1, 31),
+        type: ItemType.task,
+      ),
+      rule: RecurrenceRule.monthly,
+      count: 3,
+    );
+    existing = store.items.first;
+    expect(existing.isRecurring, isTrue);
+    expect(store.items, hasLength(3));
   });
 
   tearDown(() async {
+    store.dispose();
     await LocalStateStore.instance.resetForTesting();
     await MediaAssetStore.instance.resetForTesting();
   });
@@ -24,26 +46,6 @@ void main() {
       'stale recurring editor cannot delete after profile switch '
       '(return to original: $returnToOriginal)',
       (tester) async {
-        final store = AgendaStore();
-        final existing = await tester.runAsync<AgendaItem>(() async {
-          await store.load();
-          await store.continueWithoutAccount();
-          await store.createRecurringSeries(
-            template: AgendaItem(
-              id: 'same-id',
-              title: 'Guest monthly',
-              note: '',
-              date: DateTime(2027, 1, 31),
-              type: ItemType.task,
-            ),
-            rule: RecurrenceRule.monthly,
-            count: 3,
-          );
-          return store.items.first;
-        });
-        expect(existing, isNotNull);
-        addTearDown(store.dispose);
-
         await tester.pumpWidget(MaterialApp(
           locale: const Locale('en'),
           home: Builder(
@@ -53,7 +55,7 @@ void main() {
                   await openItemEditor(
                     context,
                     store,
-                    existing!.date,
+                    existing.date,
                     existing: existing,
                   );
                 },
@@ -71,7 +73,7 @@ void main() {
         await tester.runAsync(() async {
           await store.activateCloudAccount('different-owner');
           // A separately imported profile can have the same item identity.
-          await store.upsert(existing!.copyWith(title: 'Other profile'));
+          await store.upsert(existing.copyWith(title: 'Other profile'));
           if (returnToOriginal) await store.activateCloudAccount(null);
         });
         await tester.pump();
@@ -92,8 +94,10 @@ void main() {
           findsOneWidget,
         );
 
+        expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       },
+      timeout: const Timeout(Duration(seconds: 100)),
     );
   }
 }
