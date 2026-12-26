@@ -366,6 +366,141 @@ void main() {
     });
   }
 
+  for (final scope in [
+    RecurringEditScope.thisAndFuture,
+    RecurringEditScope.wholeSeries,
+  ]) {
+    test('scoped edit $scope is durable as one batch and retry is safe',
+        () async {
+      final store = AgendaStore();
+      await store.load();
+      await store.createRecurringSeries(
+        template: AgendaItem(
+          id: 'first',
+          title: 'Monthly',
+          note: '',
+          date: DateTime(2027, 1, 31),
+          type: ItemType.task,
+          done: true,
+        ),
+        rule: RecurrenceRule.monthly,
+        count: 4,
+      );
+      final initial = store.recurrenceSeriesFor(store.items.first);
+      final before = initial.map((item) => item.toJson()).toList();
+      final firstChangedIndex =
+          scope == RecurringEditScope.wholeSeries ? 0 : 1;
+      final expectedChanged = initial.length - firstChangedIndex;
+
+      // A failed canonical local commit must not leave newer dates or titles.
+      LocalStateStore.instance.failNextBatchForTesting();
+      await expectLater(
+        store.updateRecurringOccurrence(
+          initial[1].copyWith(title: 'New monthly'),
+          scope: scope,
+        ),
+        throwsStateError,
+      );
+      expect(
+        store.recurrenceSeriesFor(store.items.first)
+            .map((item) => item.toJson()).toList(),
+        before,
+      );
+      store.dispose();
+
+      final reloaded = AgendaStore();
+      await reloaded.load();
+      final persisted = reloaded.recurrenceSeriesFor(reloaded.items.first);
+      expect(persisted.map((item) => item.toJson()).toList(), before);
+
+      // In the old per-occurrence writer a listener observes the first
+      // modified occurrence, then a later persistence failure splits the
+      // series. The new writer publishes only the complete projection.
+      final observed = <int>[];
+      void listener() {
+        final count =
+            reloaded.items.where((item) => item.title == 'New monthly').length;
+        observed.add(count);
+        if (count > 0 && count < expectedChanged) {
+          LocalStateStore.instance.failNextBatchForTesting();
+        }
+      }
+
+      reloaded.addListener(listener);
+      await reloaded.updateRecurringOccurrence(
+        persisted[1].copyWith(title: 'New monthly'),
+        scope: scope,
+      );
+      reloaded.removeListener(listener);
+      expect(observed, isNotEmpty);
+      expect(observed, everyElement(expectedChanged));
+      reloaded.dispose();
+
+      final finalStore = AgendaStore();
+      await finalStore.load();
+      final after = finalStore.recurrenceSeriesFor(finalStore.items.first);
+      expect(after.map((item) => item.id), initial.map((item) => item.id));
+      expect(after.map((item) => item.date), initial.map((item) => item.date));
+      expect(after.map((item) => item.done), initial.map((item) => item.done));
+      expect(after.map((item) => item.title), [
+        for (var index = 0; index < initial.length; index++)
+          if (index < firstChangedIndex) 'Monthly' else 'New monthly',
+      ]);
+      finalStore.dispose();
+    });
+  }
+
+  test('queued recurring edit rolls back before switching account scope',
+      () async {
+    final store = AgendaStore();
+    await store.load();
+    await store.continueWithoutAccount();
+    await store.createRecurringSeries(
+      template: AgendaItem(
+        id: 'first',
+        title: 'Private monthly',
+        note: '',
+        date: DateTime(2027, 1, 31),
+        type: ItemType.task,
+      ),
+      rule: RecurrenceRule.monthly,
+      count: 4,
+    );
+    final initial = store.recurrenceSeriesFor(store.items.first);
+    final before = initial.map((item) => item.toJson()).toList();
+
+    // Hold the serial mutation queue with a real preceding write, then
+    // request a profile transition while the scoped edit is queued.
+    final preceding = store.upsert(
+      AgendaItem(
+        id: 'unrelated',
+        title: 'Unrelated',
+        note: '',
+        date: DateTime(2027, 1, 1),
+        type: ItemType.task,
+      ),
+      synchronizeReminders: false,
+    );
+    final edit = store.updateRecurringOccurrence(
+      initial[1].copyWith(title: 'Rejected private edit'),
+      scope: RecurringEditScope.wholeSeries,
+    );
+    final rejected = expectLater(edit, throwsA(isA<Cap0160ScopeChanged>()));
+    final transition = store.activateCloudAccount('account-B');
+    await Future.wait([preceding, rejected, transition]);
+    expect(store.items, isEmpty);
+
+    // Rejected optimistic projections must not be captured in guest storage
+    // by the profile transition after it drains the mutation queue.
+    await store.activateCloudAccount(null);
+    final restored = store.recurrenceSeriesFor(
+      store.items.firstWhere((item) => item.id == initial.first.id),
+    );
+    expect(restored.map((item) => item.toJson()).toList(), before);
+    expect(store.items.any((item) => item.id == 'unrelated'), isTrue);
+    store.dispose();
+  });
+
   test('committed reminder reconciliation continues after a failed occurrence',
       () async {
     final occurrences = List.generate(3, (index) => AgendaItem(
