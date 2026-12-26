@@ -33,6 +33,22 @@ DateTime recurrenceDateForRule(
   }
 }
 
+// Persistence is already committed before reminder reconciliation starts.
+Future<void> reconcileCommittedRecurringReminders({
+  required Iterable<AgendaItem> occurrences,
+  required bool Function() isCurrent,
+  required Future<void> Function(AgendaItem) synchronize,
+}) async {
+  for (final occurrence in occurrences) {
+    if (!isCurrent()) return;
+    try {
+      await synchronize(occurrence);
+    } catch (error) {
+      debugPrint('Recurring reminder reconciliation unavailable: ${error.runtimeType}');
+    }
+  }
+}
+
 extension RecurringLifeAgendaStore on AgendaStore {
   List<AgendaItem> recurrenceSeriesFor(AgendaItem item) {
     final seriesId = item.recurrenceSeriesId;
@@ -96,6 +112,12 @@ extension RecurringLifeAgendaStore on AgendaStore {
     // Persist the materialized series as one canonical transaction. A later
     // storage failure must not leave the first few events independently saved,
     // since retrying the editor would create a new series and duplicate them.
+    final ownerAtStart = activeAccountId;
+    final epochAtStart = accountScopeEpoch;
+    bool sameScope() =>
+        activeAccountId == ownerAtStart &&
+        accountScopeEpoch == epochAtStart &&
+        !_accountScopeTransitioning;
     final previous = <String, AgendaItem?>{};
     for (final occurrence in occurrences) {
       final index = items.indexWhere((item) => item.id == occurrence.id);
@@ -133,10 +155,14 @@ extension RecurringLifeAgendaStore on AgendaStore {
       _notifyAgendaChanged();
       rethrow;
     }
-    for (final occurrence in occurrences) {
-      await _syncReminders(occurrence);
-    }
-    _notifyAgendaChanged();
+    // A provider or local reminder bookkeeping failure must not make
+    // a committed series appear unsaved and invite a duplicate retry.
+    await reconcileCommittedRecurringReminders(
+      occurrences: occurrences,
+      isCurrent: sameScope,
+      synchronize: (item) => _syncReminders(item),
+    );
+    if (sameScope()) _notifyAgendaChanged();
   }
 
   Future<void> updateRecurringOccurrence(
