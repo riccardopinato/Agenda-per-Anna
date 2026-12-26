@@ -125,6 +125,92 @@ void main() {
     reloaded.dispose();
   });
 
+  test('creating a series never exposes a partially committed schedule',
+      () async {
+    final store = AgendaStore();
+    await store.load();
+    final observed = <int>[];
+    void listener() {
+      observed.add(store.items.length);
+      // Old per-occurrence writer: first event is already durable here.
+      // Inject the next write failure, which previously left that event saved.
+      if (store.items.length == 1) {
+        LocalStateStore.instance.failNextBatchForTesting();
+      }
+    }
+
+    store.addListener(listener);
+    await store.createRecurringSeries(
+      template: AgendaItem(
+        id: 'first',
+        title: 'Monthly',
+        note: '',
+        date: DateTime(2027, 1, 31),
+        type: ItemType.task,
+      ),
+      rule: RecurrenceRule.monthly,
+      count: 4,
+    );
+    store.removeListener(listener);
+    expect(observed, isNotEmpty);
+    expect(observed, everyElement(4));
+    store.dispose();
+
+    final reloaded = AgendaStore();
+    await reloaded.load();
+    expect(reloaded.items, hasLength(4));
+    expect(reloaded.recurrenceSeriesFor(reloaded.items.first), hasLength(4));
+    reloaded.dispose();
+  });
+
+  test('failed recurring batch rolls back and retry persists one series',
+      () async {
+    final store = AgendaStore();
+    await store.load();
+    final unrelated = AgendaItem(
+      id: 'unrelated',
+      title: 'Existing task',
+      note: '',
+      date: DateTime(2027, 1, 1),
+      type: ItemType.task,
+    );
+    await store.upsert(unrelated);
+    final newTemplate = AgendaItem(
+      id: 'first',
+      title: 'New monthly',
+      note: '',
+      date: DateTime(2027, 1, 31),
+      type: ItemType.task,
+    );
+    Future<void> create(AgendaStore candidate) =>
+        candidate.createRecurringSeries(
+          template: newTemplate,
+          rule: RecurrenceRule.monthly,
+          count: 4,
+        );
+
+    LocalStateStore.instance.failNextBatchForTesting();
+    await expectLater(create(store), throwsStateError);
+    expect(store.items.map((item) => item.id), ['unrelated']);
+    store.dispose();
+
+    final reloaded = AgendaStore();
+    await reloaded.load();
+    expect(reloaded.items.map((item) => item.id), ['unrelated']);
+    await create(reloaded);
+    expect(reloaded.items, hasLength(5));
+    reloaded.dispose();
+
+    final finalStore = AgendaStore();
+    await finalStore.load();
+    final first = finalStore.items.singleWhere((item) => item.id == 'first');
+    expect(finalStore.items, hasLength(5));
+    expect(finalStore.recurrenceSeriesFor(first), hasLength(4));
+    expect(finalStore.items.singleWhere((item) => item.id == 'unrelated').title,
+        'Existing task');
+    finalStore.dispose();
+  });
+
   test('this-and-future edit leaves earlier occurrence untouched', () async {
     final store = AgendaStore();
     await store.load();
