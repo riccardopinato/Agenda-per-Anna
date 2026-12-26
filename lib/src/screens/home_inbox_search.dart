@@ -500,141 +500,161 @@ Future<void> _handleIncomingShareCapture(
   AgendaStore store,
   IncomingShareCapture capture,
 ) async {
+  final scopeGuard = Cap0160TagEditGuard(store);
   final preview = capture.text.trim();
-  final destination = await showModalBottomSheet<String>(
-    context: context,
-    showDragHandle: true,
-    builder: (sheetContext) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ListTile(
-            leading: CircleAvatar(
-              child: Icon(
-                capture.hasImage
-                    ? Icons.photo_outlined
-                    : Icons.ios_share_outlined,
-              ),
-            ),
-            title: Text(
-              capture.hasImage
-                  ? AnnaStrings.of(context).v100SharedPhotoTitle
-                  : AnnaStrings.of(context).v100SharedContentTitle,
-            ),
-            subtitle: preview.isEmpty
-                ? Text(AnnaStrings.of(context).v100ChooseDestination)
-                : Text(
-                    preview,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-          ),
-          if (!capture.hasImage)
+
+  void showMessage(String message) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  try {
+    // All destinations are private. Pin the resolved account and epoch before
+    // opening the modal; a stale selection or queued save must never target a
+    // different profile (including an A → B → A transition).
+    _ensureUnifiedCaptureScope(scopeGuard);
+    final destination = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
             ListTile(
-              leading: const Icon(Icons.inbox_outlined),
-              title: Text(AnnaStrings.of(context).v100SaveInbox),
-              subtitle: Text(AnnaStrings.of(context).v100OrganizeLater),
-              onTap: () => Navigator.pop(sheetContext, 'inbox'),
+              leading: CircleAvatar(
+                child: Icon(
+                  capture.hasImage
+                      ? Icons.photo_outlined
+                      : Icons.ios_share_outlined,
+                ),
+              ),
+              title: Text(
+                capture.hasImage
+                    ? AnnaStrings.of(context).v100SharedPhotoTitle
+                    : AnnaStrings.of(context).v100SharedContentTitle,
+              ),
+              subtitle: preview.isEmpty
+                  ? Text(AnnaStrings.of(context).v100ChooseDestination)
+                  : Text(
+                      preview,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                    ),
             ),
-          ListTile(
-            leading: const Icon(Icons.auto_stories_outlined),
-            title: Text(AnnaStrings.of(context).v100SaveTodayDiary),
-            subtitle: Text(
-              capture.hasImage
-                  ? AnnaStrings.of(context).v100SharedPhotoDiaryDescription
-                  : AnnaStrings.of(context).v100SharedTextDiaryDescription,
+            if (!capture.hasImage)
+              ListTile(
+                leading: const Icon(Icons.inbox_outlined),
+                title: Text(AnnaStrings.of(context).v100SaveInbox),
+                subtitle: Text(AnnaStrings.of(context).v100OrganizeLater),
+                onTap: () => Navigator.pop(sheetContext, 'inbox'),
+              ),
+            ListTile(
+              leading: const Icon(Icons.auto_stories_outlined),
+              title: Text(AnnaStrings.of(context).v100SaveTodayDiary),
+              subtitle: Text(
+                capture.hasImage
+                    ? AnnaStrings.of(context).v100SharedPhotoDiaryDescription
+                    : AnnaStrings.of(context).v100SharedTextDiaryDescription,
+              ),
+              onTap: () => Navigator.pop(sheetContext, 'diary'),
             ),
-            onTap: () => Navigator.pop(sheetContext, 'diary'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.close),
-            title: Text(AnnaStrings.of(context).cancel),
-            onTap: () => Navigator.pop(sheetContext, 'cancel'),
-          ),
-        ],
+            ListTile(
+              leading: const Icon(Icons.close),
+              title: Text(AnnaStrings.of(context).cancel),
+              onTap: () => Navigator.pop(sheetContext, 'cancel'),
+            ),
+          ],
+        ),
       ),
-    ),
-  );
+    );
 
-  if (destination == null || destination == 'cancel') {
-    if (capture.hasImage) {
-      await ShareCaptureService.instance.discardImage(capture.imageToken);
+    if (destination == null || destination == 'cancel' || !context.mounted) {
+      return;
     }
-    return;
-  }
+    _ensureUnifiedCaptureScope(scopeGuard);
+    final day = _normalizeUnifiedCaptureDay(DateTime.now());
 
-  if (!context.mounted) {
-    if (capture.hasImage) {
-      await ShareCaptureService.instance.discardImage(capture.imageToken);
-    }
-    return;
-  }
-
-  final day = _normalizeUnifiedCaptureDay(DateTime.now());
-
-  if (destination == 'inbox') {
-    if (preview.isNotEmpty) {
-      await _saveUnifiedCaptureText(
-        store,
-        day,
-        preview,
-        toInbox: true,
-      );
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(AnnaStrings.of(context).v100SharedSavedInbox)),
+    if (destination == 'inbox') {
+      if (preview.isNotEmpty) {
+        await _saveUnifiedCaptureText(
+          store,
+          day,
+          preview,
+          toInbox: true,
+          scopeGuard: scopeGuard,
         );
+        if (context.mounted && scopeGuard.isCurrent) {
+          showMessage(AnnaStrings.of(context).v100SharedSavedInbox);
+        }
       }
+      return;
     }
-    return;
-  }
 
-  if (!capture.hasImage) {
-    final text = await showDiaryNoteEditor(
+    if (!capture.hasImage) {
+      final text = await showDiaryNoteEditor(
+        context,
+        initialText: preview,
+      );
+      if (text == null || text.trim().isEmpty || !context.mounted) return;
+      _ensureUnifiedCaptureScope(scopeGuard);
+      await _saveUnifiedCaptureText(store, day, text, scopeGuard: scopeGuard);
+      if (context.mounted && scopeGuard.isCurrent) {
+        showMessage(AnnaStrings.of(context).v100SharedSavedDiary);
+      }
+      return;
+    }
+
+    final rawBytes = await ShareCaptureService.instance.consumeImageBytes(
+      capture.imageToken,
+    );
+    if (!context.mounted) return;
+    _ensureUnifiedCaptureScope(scopeGuard);
+    if (rawBytes == null || rawBytes.isEmpty) {
+      showMessage(AnnaStrings.of(context).v100SharedPhotoReadFailed);
+      return;
+    }
+
+    final imageBytes = await _compressDiaryImageBytes(rawBytes);
+    if (!context.mounted) return;
+    _ensureUnifiedCaptureScope(scopeGuard);
+    if (imageBytes.isEmpty) {
+      showMessage(AnnaStrings.of(context).v100SharedPhotoReadFailed);
+      return;
+    }
+    final caption = await showDiaryCaptionEditor(
       context,
       initialText: preview,
+      adding: true,
     );
-    if (text == null || text.trim().isEmpty) return;
-    await _saveUnifiedCaptureText(store, day, text);
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(AnnaStrings.of(context).v100SharedSavedDiary)),
-      );
-    }
-    return;
-  }
+    if (caption == null || !context.mounted) return;
+    _ensureUnifiedCaptureScope(scopeGuard);
 
-  final rawBytes = await ShareCaptureService.instance.consumeImageBytes(
-    capture.imageToken,
-  );
-  if (rawBytes == null || rawBytes.isEmpty) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(AnnaStrings.of(context).v100SharedPhotoReadFailed)),
-      );
-    }
-    return;
-  }
-
-  final imageBytes = await _compressDiaryImageBytes(rawBytes);
-  if (!context.mounted) return;
-  final caption = await showDiaryCaptionEditor(
-    context,
-    initialText: preview,
-    adding: true,
-  );
-  if (caption == null) return;
-
-  await _saveUnifiedCapturePhoto(
-    store,
-    day,
-    imageBytes,
-    caption: caption,
-  );
-  if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(AnnaStrings.of(context).v100SharedPhotoSaved)),
+    await _saveUnifiedCapturePhoto(
+      store,
+      day,
+      imageBytes,
+      caption: caption,
+      scopeGuard: scopeGuard,
     );
+    if (context.mounted && scopeGuard.isCurrent) {
+      showMessage(AnnaStrings.of(context).v100SharedPhotoSaved);
+    }
+  } on Cap0160ScopeChanged {
+    if (context.mounted) {
+      showMessage(AnnaStrings.of(context).v100ShareScopeChanged);
+    }
+  } catch (_) {
+    // Do not display captured content or storage exceptions and do not claim
+    // a save succeeded. A retry is intentional, never automatic.
+    if (context.mounted && scopeGuard.isCurrent) {
+      showMessage(AnnaStrings.of(context).v100ShareSaveUnconfirmed);
+    }
+  } finally {
+    // The native token names only the existing app-private temporary copy.
+    // Consuming or discarding it is idempotent and does not touch the origin.
+    if (capture.hasImage) {
+      await ShareCaptureService.instance.discardImage(capture.imageToken);
+    }
   }
 }
 

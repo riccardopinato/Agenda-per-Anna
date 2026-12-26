@@ -27,6 +27,7 @@ class LocalStateStore {
   Database? _database;
   Future<LocalStateStore>? _opening;
   bool _failNextBatchForTesting = false;
+  Future<void> Function()? _beforeBatchFailureForTesting;
 
   Set<String> get corruptKeys => Set<String>.unmodifiable(_corruptKeys);
   Set<String> get recoveredKeys => Set<String>.unmodifiable(_recoveredKeys);
@@ -173,16 +174,22 @@ class LocalStateStore {
     return true;
   }
 
-  void failNextBatchForTesting() {
+  void failNextBatchForTesting({
+    Future<void> Function()? beforeFailure,
+  }) {
     if (!localStateBackendIsTest) {
       throw StateError('Test-only LocalStateStore failure injection.');
     }
     _failNextBatchForTesting = true;
+    _beforeBatchFailureForTesting = beforeFailure;
   }
 
   Future<void> writeBatch(Map<String, String?> changes) async {
     if (_failNextBatchForTesting) {
       _failNextBatchForTesting = false;
+      final beforeFailure = _beforeBatchFailureForTesting;
+      _beforeBatchFailureForTesting = null;
+      if (beforeFailure != null) await beforeFailure();
       throw StateError('injected_local_batch_failure');
     }
     final db = _requireDatabase();
@@ -268,6 +275,7 @@ class LocalStateStore {
     _corruptKeys.clear();
     _recoveredKeys.clear();
     _failNextBatchForTesting = false;
+    _beforeBatchFailureForTesting = null;
     if (db != null) {
       try {
         await db.close();
