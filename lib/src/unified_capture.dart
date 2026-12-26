@@ -270,17 +270,29 @@ DateTime _unifiedCaptureTimestamp(DateTime day) {
   );
 }
 
+void _ensureUnifiedCaptureScope(Cap0160TagEditGuard? scopeGuard) {
+  if (scopeGuard != null && !scopeGuard.isCurrent) {
+    throw const Cap0160ScopeChanged();
+  }
+}
+
 Future<void> _saveUnifiedCaptureText(
   AgendaStore store,
   DateTime day,
   String text, {
   bool toInbox = false,
+  Cap0160TagEditGuard? scopeGuard,
 }) async {
+  _ensureUnifiedCaptureScope(scopeGuard);
   final value = text.trim();
   if (value.isEmpty) return;
 
   if (toInbox) {
-    await store.addInboxEntry(value);
+    if (scopeGuard == null) {
+      await store.addInboxEntry(value);
+    } else {
+      await store.addInboxEntry(value, scopeGuard: scopeGuard);
+    }
     return;
   }
 
@@ -299,6 +311,7 @@ Future<void> _saveUnifiedCaptureText(
         ),
       ],
     ),
+    scopeGuard: scopeGuard,
   );
 }
 
@@ -335,32 +348,42 @@ Future<void> _saveUnifiedCapturePhoto(
   DateTime day,
   Uint8List imageBytes, {
   String caption = '',
+  Cap0160TagEditGuard? scopeGuard,
 }) async {
+  _ensureUnifiedCaptureScope(scopeGuard);
   if (imageBytes.isEmpty) return;
 
   final normalizedDay = _normalizeUnifiedCaptureDay(day);
-  final mediaAssetId = await MediaAssetStore.instance.put(imageBytes);
-  final mediaThumbnailAssetId = await MediaAssetStore.instance.put(
-    await _diaryThumbnailBytes(imageBytes),
-  );
-  final journal = store.journal(normalizedDay);
+  // Serialize media staging/commit with the existing GC/restore boundary.
+  // A stale account must not attach media to a journal in another profile.
+  await store.withDiaryMediaTransaction((put) async {
+    _ensureUnifiedCaptureScope(scopeGuard);
+    final thumbnail = await _diaryThumbnailBytes(imageBytes);
+    _ensureUnifiedCaptureScope(scopeGuard);
+    final mediaAssetId = await put(imageBytes);
+    _ensureUnifiedCaptureScope(scopeGuard);
+    final mediaThumbnailAssetId = await put(thumbnail);
+    _ensureUnifiedCaptureScope(scopeGuard);
+    final journal = store.journal(normalizedDay);
 
-  await store.saveJournal(
-    normalizedDay,
-    journal.copyWith(
-      blocks: [
-        ...journal.blocks,
-        DiaryBlock(
-          id: const Uuid().v4(),
-          type: DiaryBlockType.photo,
-          createdAt: _unifiedCaptureTimestamp(normalizedDay),
-          text: caption.trim(),
-          mediaAssetId: mediaAssetId,
-          mediaThumbnailAssetId: mediaThumbnailAssetId,
-        ),
-      ],
-    ),
-  );
+    await store.saveJournal(
+      normalizedDay,
+      journal.copyWith(
+        blocks: [
+          ...journal.blocks,
+          DiaryBlock(
+            id: const Uuid().v4(),
+            type: DiaryBlockType.photo,
+            createdAt: _unifiedCaptureTimestamp(normalizedDay),
+            text: caption.trim(),
+            mediaAssetId: mediaAssetId,
+            mediaThumbnailAssetId: mediaThumbnailAssetId,
+          ),
+        ],
+      ),
+      scopeGuard: scopeGuard,
+    );
+  });
 }
 
 Future<ImageSource?> _chooseUnifiedCaptureImageSource(
