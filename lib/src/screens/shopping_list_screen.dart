@@ -180,18 +180,30 @@ class _ShoppingListScreenState extends State<ShoppingListScreen> {
   }
 
   Future<void> _editPrivate(ShoppingItem item) async {
+    final guard = Cap0160TagEditGuard(widget.store);
+    if (!guard.isCurrent) return;
     final value = await _showEditor(
       name: item.name,
       quantity: item.quantity,
       category: item.category,
     );
-    if (value == null) return;
-    await widget.store.updateShoppingItem(
-      item,
-      name: value.name,
-      quantity: value.quantity,
-      category: value.category,
-    );
+    if (!mounted || value == null || !guard.isCurrent) return;
+    try {
+      await widget.store.updateShoppingItem(
+        item,
+        name: value.name,
+        quantity: value.quantity,
+        category: value.category,
+        guard: guard,
+      );
+    } on Cap0160ScopeChanged {
+      return;
+    } catch (_) {
+      if (!mounted || !guard.isCurrent) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AnnaStrings.of(context).d3('shared_operationFailed'))),
+      );
+    }
   }
 
   Future<void> _editShared(SharedEntry entry) async {

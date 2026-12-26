@@ -75,6 +75,111 @@ void main() {
     second.dispose();
   });
 
+  test('stale private shopping editor preserves newer purchase and quantity',
+      () async {
+    final store = AgendaStore();
+    await store.load();
+    final original = (await store.addShoppingItem('Latte', quantity: '2'))!;
+    final bread = (await store.addShoppingItem('Pane'))!;
+    await store.updateShoppingItem(original, quantity: '3');
+    await store.reorderShoppingItems([bread.id, original.id]);
+    await store.toggleShoppingItem(original.id);
+    final purchased = store.purchasedShoppingItems.single;
+
+    await store.updateShoppingItem(
+      original,
+      name: 'Latte intero',
+      quantity: original.quantity,
+      category: original.category,
+    );
+
+    final updated = store.purchasedShoppingItems.single;
+    expect(updated.name, 'Latte intero');
+    expect(updated.quantity, '3');
+    expect(updated.purchaseCount, 1);
+    expect(updated.sortOrder, purchased.sortOrder);
+    expect(updated.lastPurchasedAt, purchased.lastPurchasedAt);
+    expect(updated.createdAt, purchased.createdAt);
+    store.dispose();
+
+    final restored = AgendaStore();
+    await restored.load();
+    final saved = restored.purchasedShoppingItems.single;
+    expect(saved.toJson(), updated.toJson());
+    restored.dispose();
+  });
+
+  test('private shopping stale account epoch and removed record do not write',
+      () async {
+    final store = AgendaStore();
+    await store.load();
+    await store.activateCloudAccount('shopping-editor-a');
+    final original = (await store.addShoppingItem('Latte'))!;
+    final guard = Cap0160TagEditGuard(store);
+    expect(guard.isCurrent, isTrue);
+    await store.activateCloudAccount('shopping-editor-b');
+    await store.activateCloudAccount('shopping-editor-a');
+    expect(guard.isCurrent, isFalse);
+    await expectLater(
+      store.updateShoppingItem(original, name: 'Stale', guard: guard),
+      throwsA(isA<Cap0160ScopeChanged>()),
+    );
+    expect(store.shoppingItems.single.name, 'Latte');
+
+    final current = store.shoppingItems.single;
+    final freshGuard = Cap0160TagEditGuard(store);
+    expect(await store.moveShoppingItemToTrash(current.id), isTrue);
+    await store.updateShoppingItem(current, name: 'Resurrect', guard: freshGuard);
+    expect(store.shoppingItems, isEmpty);
+    expect(store.trash.single.kind, TrashEntityKind.shoppingItem);
+    store.dispose();
+  });
+
+  test('queued private editor is rejected before profile snapshot', () async {
+    final store = AgendaStore();
+    await store.load();
+    await store.activateCloudAccount('shopping-queued-a');
+    final original = (await store.addShoppingItem('Latte'))!;
+    final guard = Cap0160TagEditGuard(store);
+    expect(guard.isCurrent, isTrue);
+
+    // Keep an unrelated local write ahead of this edit in the canonical
+    // mutation queue. The transition invalidates the edit before it runs.
+    final earlier = store.addShoppingItem('Pane');
+    final edit = store.updateShoppingItem(original, name: 'Stale', guard: guard);
+    final rejected = expectLater(edit, throwsA(isA<Cap0160ScopeChanged>()));
+    final switching = store.activateCloudAccount('shopping-queued-b');
+    await earlier;
+    await rejected;
+    await switching;
+    expect(store.shoppingItems, isEmpty);
+    await store.activateCloudAccount('shopping-queued-a');
+    expect(store.shoppingItems.map((item) => item.name), containsAll(['Latte', 'Pane']));
+    expect(store.shoppingItems.any((item) => item.name == 'Stale'), isFalse);
+    store.dispose();
+  });
+
+  test('private editor failure rolls back the optimistic row', () async {
+    final store = AgendaStore();
+    await store.load();
+    await store.continueWithoutAccount();
+    final original = (await store.addShoppingItem('Latte', quantity: '2'))!;
+    final guard = Cap0160TagEditGuard(store);
+    expect(guard.isCurrent, isTrue);
+    LocalStateStore.instance.failNextBatchForTesting();
+    await expectLater(
+      store.updateShoppingItem(original, quantity: '4', guard: guard),
+      throwsStateError,
+    );
+    expect(store.shoppingItems.single.toJson(), original.toJson());
+    store.dispose();
+
+    final restored = AgendaStore();
+    await restored.load();
+    expect(restored.shoppingItems.single.toJson(), original.toJson());
+    restored.dispose();
+  });
+
   test('private shopping uses Trash and restores losslessly', () async {
     final store = AgendaStore();
     await store.load();
