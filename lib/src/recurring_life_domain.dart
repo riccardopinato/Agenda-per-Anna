@@ -49,6 +49,18 @@ Future<void> reconcileCommittedRecurringReminders({
   }
 }
 
+// Reuse the canonical queued mutation guard without imposing tag-editor-only
+// entry or UI filter restrictions on existing agenda persistence callers.
+class _RecurringAccountGuard extends Cap0160TagEditGuard {
+  _RecurringAccountGuard(super.store);
+
+  @override
+  bool get isCurrent =>
+      store.activeAccountId == accountId &&
+      store.accountScopeEpoch == epoch &&
+      !store._accountScopeTransitioning;
+}
+
 extension RecurringLifeAgendaStore on AgendaStore {
   List<AgendaItem> recurrenceSeriesFor(AgendaItem item) {
     final seriesId = item.recurrenceSeriesId;
@@ -109,15 +121,19 @@ extension RecurringLifeAgendaStore on AgendaStore {
       occurrences.add(withIdentity);
     }
 
-    // Persist the materialized series as one canonical transaction. A later
-    // storage failure must not leave the first few events independently saved,
-    // since retrying the editor would create a new series and duplicate them.
-    final ownerAtStart = activeAccountId;
-    final epochAtStart = accountScopeEpoch;
-    bool sameScope() =>
-        activeAccountId == ownerAtStart &&
-        accountScopeEpoch == epochAtStart &&
-        !_accountScopeTransitioning;
+    await _persistRecurringBatch(occurrences);
+  }
+
+  /// Materialized creation and scoped updates share the canonical batch
+  /// transaction. A later per-item failure cannot leave a split series.
+  Future<void> _persistRecurringBatch(List<AgendaItem> occurrences) async {
+    if (occurrences.isEmpty) return;
+    if (_accountScopeTransitioning ||
+        _unreadableStorageKeys.contains(AgendaStore._itemsKey)) {
+      throw StateError('recurring_agenda_storage_unavailable');
+    }
+    final guard = _RecurringAccountGuard(this);
+    bool sameScope() => guard.isCurrent;
     final previous = <String, AgendaItem?>{};
     for (final occurrence in occurrences) {
       final index = items.indexWhere((item) => item.id == occurrence.id);
@@ -129,18 +145,10 @@ extension RecurringLifeAgendaStore on AgendaStore {
       }
     }
     _invalidateDayIndex();
-    try {
-      await _persistEntityMutations([
-        for (final occurrence in occurrences)
-          (
-            type: 'item',
-            id: occurrence.id,
-            payload: occurrence.toJson(),
-            deleted: false,
-          ),
-      ]);
-    } catch (_) {
-      // Match the canonical single-item rollback: preserve any newer edits.
+    void rollbackProjection() {
+      // Match the canonical single-item rollback: preserve newer edits.
+      // Scope rejection invokes this before releasing the mutation queue.
+      var changed = false;
       for (final occurrence in occurrences) {
         final index = items.indexWhere((item) => item.id == occurrence.id);
         if (index < 0 || !identical(items[index], occurrence)) continue;
@@ -150,9 +158,26 @@ extension RecurringLifeAgendaStore on AgendaStore {
         } else {
           items[index] = prior;
         }
+        changed = true;
       }
-      _invalidateDayIndex();
-      _notifyAgendaChanged();
+      if (changed) {
+        _invalidateDayIndex();
+        if (sameScope()) _notifyAgendaChanged();
+      }
+    }
+
+    try {
+      await _persistEntityMutations([
+        for (final occurrence in occurrences)
+          (
+            type: 'item',
+            id: occurrence.id,
+            payload: occurrence.toJson(),
+            deleted: false,
+          ),
+      ], scopeGuard: guard, onScopeRejected: rollbackProjection);
+    } catch (_) {
+      rollbackProjection();
       rethrow;
     }
     // A provider or local reminder bookkeeping failure must not make
@@ -225,6 +250,7 @@ extension RecurringLifeAgendaStore on AgendaStore {
           )
         : edited.date;
 
+    final occurrences = <AgendaItem>[];
     for (final target in targets) {
       final relativeIndex = target.recurrenceIndex - baseIndex;
       // A metadata-only edit must not re-anchor materialized occurrences
@@ -236,7 +262,7 @@ extension RecurringLifeAgendaStore on AgendaStore {
               relativeIndex,
             )
           : target.date;
-      await upsert(
+      occurrences.add(
         target.copyWith(
           title: edited.title,
           note: edited.note,
@@ -256,6 +282,7 @@ extension RecurringLifeAgendaStore on AgendaStore {
         ),
       );
     }
+    await _persistRecurringBatch(occurrences);
   }
 
   Future<void> deleteRecurringOccurrence(
