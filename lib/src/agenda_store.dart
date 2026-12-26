@@ -1314,8 +1314,11 @@ class AgendaStore extends ChangeNotifier {
   static Future<void> Function()? beforeMediaPruneForTesting;
 
   Future<void> _runMediaMaintenance() async {
-    if (_backupRestoreIdle != null || _mediaMaintenanceIdle != null ||
-        _profileTransitionsInFlight != 0) return;
+    if (_backupRestoreIdle != null ||
+        _mediaMaintenanceIdle != null ||
+        _profileTransitionsInFlight != 0) {
+      return;
+    }
     final idle = Completer<void>();
     _mediaMaintenanceIdle = idle;
     try {
