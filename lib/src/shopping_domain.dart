@@ -158,7 +158,7 @@ extension ShoppingAgendaStore on AgendaStore {
     if (guard != null && (!identical(guard.store, this) || !guard.isCurrent)) {
       throw const Cap0160ScopeChanged();
     }
-    if (_unreadableStorageKeys.contains(_shoppingKey)) {
+    if (_unreadableStorageKeys.contains(AgendaStore._shoppingKey)) {
       throw StateError('shopping_storage_unavailable');
     }
     final index = shoppingItems.indexWhere((value) => value.id == item.id);
