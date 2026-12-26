@@ -820,27 +820,36 @@ Future<WorkoutPlan?> showWorkoutPlanEditor(
   final exercisesController = TextEditingController(text: initialExercisesText);
   String? error;
 
-  final result = await showModalBottomSheet<WorkoutPlan>(
+  ModalRoute<WorkoutPlan>? sheetRoute;
+  Future<WorkoutPlan?> openSheet() => showModalBottomSheet<WorkoutPlan>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
     builder: (sheetContext) => StatefulBuilder(
       builder: (context, setLocal) {
+        sheetRoute ??= ModalRoute.of<WorkoutPlan>(sheetContext);
+        bool canEditSheet() =>
+            sheetContext.mounted && context.mounted &&
+            sheetRoute?.isActive == true && sheetRoute?.isCurrent == true;
+
         Future<void> importTextFile() async {
+          if (!canEditSheet()) return;
           final file = await FilePicker.pickFile(
             type: FileType.custom,
             allowedExtensions: const ['txt', 'csv'],
           );
-          if (file == null) return;
+          if (!canEditSheet() || file == null) return;
           Uint8List bytes;
           try {
             bytes = await file.readAsBytes();
           } catch (_) {
+            if (!canEditSheet()) return;
             setLocal(
               () => error = strings.cannotReadFile,
             );
             return;
           }
+          if (!canEditSheet()) return;
           if (bytes.isEmpty) {
             setLocal(
               () => error = strings.cannotReadFile,
@@ -863,6 +872,7 @@ Future<WorkoutPlan?> showWorkoutPlanEditor(
         }
 
         void save() {
+          if (!canEditSheet()) return;
           final name = nameController.text.trim();
           if (name.isEmpty) {
             setLocal(() => error = strings.givePlanName);
@@ -1029,10 +1039,16 @@ Future<WorkoutPlan?> showWorkoutPlanEditor(
     ),
   );
 
-  nameController.dispose();
-  noteController.dispose();
-  exercisesController.dispose();
-  return result;
+  try {
+    return await openSheet();
+  } finally {
+    // The pop result arrives before the reverse transition disposes the
+    // sheet's TextFields. Keep their controllers alive until route teardown.
+    await sheetRoute?.completed;
+    nameController.dispose();
+    noteController.dispose();
+    exercisesController.dispose();
+  }
 }
 
 String _workoutExerciseLabel(WorkoutExercise exercise, AnnaStrings strings) {
