@@ -153,22 +153,56 @@ extension ShoppingAgendaStore on AgendaStore {
     String? name,
     String? quantity,
     ShoppingCategory? category,
+    Cap0160TagEditGuard? guard,
   }) async {
+    if (guard != null && (!identical(guard.store, this) || !guard.isCurrent)) {
+      throw const Cap0160ScopeChanged();
+    }
+    if (_unreadableStorageKeys.contains(_shoppingKey)) {
+      throw StateError('shopping_storage_unavailable');
+    }
     final index = shoppingItems.indexWhere((value) => value.id == item.id);
     if (index < 0) return;
-    final cleanName = (name ?? item.name).trim();
-    if (cleanName.isEmpty) return;
-    final updated = item.copyWith(
-      name: cleanName,
-      quantity: quantity?.trim(),
-      category: category,
+    final current = shoppingItems[index];
+    if (!current.createdAt.isAtSameMomentAs(item.createdAt)) return;
+    final cleanName = name?.trim();
+    if (cleanName != null && cleanName.isEmpty) return;
+    final cleanQuantity = quantity?.trim();
+    // The editor may hold an earlier snapshot. Apply only fields changed
+    // by the editor and retain newer purchase history, order and other fields.
+    final updated = current.copyWith(
+      name: cleanName == item.name ? null : cleanName,
+      quantity: cleanQuantity == item.quantity ? null : cleanQuantity,
+      category: category == item.category ? null : category,
     );
+    if (updated.name == current.name &&
+        updated.quantity == current.quantity &&
+        updated.category == current.category) {
+      return;
+    }
     shoppingItems[index] = updated;
-    await _persistEntityMutation(
-      type: 'shopping',
-      id: updated.id,
-      payload: updated.toJson(),
-    );
+    void rollbackRejectedShoppingItem() {
+      final currentIndex =
+          shoppingItems.indexWhere((value) => value.id == updated.id);
+      if (currentIndex >= 0 &&
+          identical(shoppingItems[currentIndex], updated)) {
+        shoppingItems[currentIndex] = current;
+        _notifyShoppingChanged();
+      }
+    }
+
+    try {
+      await _persistEntityMutation(
+        type: 'shopping',
+        id: updated.id,
+        payload: updated.toJson(),
+        scopeGuard: guard,
+        onScopeRejected: rollbackRejectedShoppingItem,
+      );
+    } catch (_) {
+      rollbackRejectedShoppingItem();
+      rethrow;
+    }
     _notifyShoppingChanged();
   }
 
