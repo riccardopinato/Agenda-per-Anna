@@ -59,6 +59,7 @@ extension RecurringLifeAgendaStore on AgendaStore {
     final safeCount = count.clamp(2, 60).toInt();
     final seriesId = template.recurrenceSeriesId ?? const Uuid().v4();
 
+    final occurrences = <AgendaItem>[];
     for (var index = 0; index < safeCount; index++) {
       final occurrence = template.copyWith(
         date: recurrenceDateForRule(template.date, rule, index),
@@ -89,8 +90,53 @@ extension RecurringLifeAgendaStore on AgendaStore {
               recurrenceIndex: occurrence.recurrenceIndex,
               recurrenceCount: occurrence.recurrenceCount,
             );
-      await upsert(withIdentity);
+      occurrences.add(withIdentity);
     }
+
+    // Persist the materialized series as one canonical transaction. A later
+    // storage failure must not leave the first few events independently saved,
+    // since retrying the editor would create a new series and duplicate them.
+    final previous = <String, AgendaItem?>{};
+    for (final occurrence in occurrences) {
+      final index = items.indexWhere((item) => item.id == occurrence.id);
+      previous[occurrence.id] = index < 0 ? null : items[index];
+      if (index < 0) {
+        items.add(occurrence);
+      } else {
+        items[index] = occurrence;
+      }
+    }
+    _invalidateDayIndex();
+    try {
+      await _persistEntityMutations([
+        for (final occurrence in occurrences)
+          (
+            type: 'item',
+            id: occurrence.id,
+            payload: occurrence.toJson(),
+            deleted: false,
+          ),
+      ]);
+    } catch (_) {
+      // Match the canonical single-item rollback: preserve any newer edits.
+      for (final occurrence in occurrences) {
+        final index = items.indexWhere((item) => item.id == occurrence.id);
+        if (index < 0 || !identical(items[index], occurrence)) continue;
+        final prior = previous[occurrence.id];
+        if (prior == null) {
+          items.removeAt(index);
+        } else {
+          items[index] = prior;
+        }
+      }
+      _invalidateDayIndex();
+      _notifyAgendaChanged();
+      rethrow;
+    }
+    for (final occurrence in occurrences) {
+      await _syncReminders(occurrence);
+    }
+    _notifyAgendaChanged();
   }
 
   Future<void> updateRecurringOccurrence(
