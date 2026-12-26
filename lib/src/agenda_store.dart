@@ -606,6 +606,7 @@ class AgendaStore extends ChangeNotifier {
     bool createAutoSnapshot = true,
     Cap0160TagEditGuard? scopeGuard,
     void Function()? onScopeRejected,
+    void Function()? onMutationFailed,
   }) async {
     final preceding = _localMutationTail;
     final completed = Completer<void>();
@@ -621,6 +622,11 @@ class AgendaStore extends ChangeNotifier {
       // Revert private UI projections before releasing the mutation queue:
       // a profile transition awaiting this tail must not snapshot a rejected edit.
       onScopeRejected?.call();
+      rethrow;
+    } catch (_) {
+      // A guarded caller can also opt into rollback for an ordinary failed
+      // batch: an account transition may already be waiting on this tail.
+      onMutationFailed?.call();
       rethrow;
     } finally {
       // Even a failed operation must release the next queued writer.
@@ -739,6 +745,7 @@ class AgendaStore extends ChangeNotifier {
     bool createAutoSnapshot = true,
     Cap0160TagEditGuard? scopeGuard,
     void Function()? onScopeRejected,
+    void Function()? onMutationFailed,
   }) =>
       _persistEntityMutations(
         [
@@ -752,6 +759,7 @@ class AgendaStore extends ChangeNotifier {
         createAutoSnapshot: createAutoSnapshot,
         scopeGuard: scopeGuard,
         onScopeRejected: onScopeRejected,
+        onMutationFailed: onMutationFailed,
       );
 
   Map<String, dynamic>? _localEntityPayload(
@@ -3232,6 +3240,8 @@ class AgendaStore extends ChangeNotifier {
         payload: journal.toLocalJson(),
         scopeGuard: scopeGuard,
         onScopeRejected: rollbackRejectedJournal,
+        onMutationFailed:
+            scopeGuard == null ? null : rollbackRejectedJournal,
       );
     } catch (_) {
       rollbackRejectedJournal();
@@ -5638,21 +5648,51 @@ class AgendaStore extends ChangeNotifier {
   }
   int get pendingCloudChanges => _syncQueue.length;
 
-  Future<void> addInboxEntry(String text) async {
+  Future<void> addInboxEntry(String text, {
+    Cap0160TagEditGuard? scopeGuard,
+  }) async {
+    if (scopeGuard != null && !scopeGuard.isCurrent) {
+      throw const Cap0160ScopeChanged();
+    }
     final value = text.trim();
     if (value.isEmpty) return;
+    if (_unreadableStorageKeys.contains(_inboxKey)) {
+      throw StateError('inbox_storage_unavailable');
+    }
     final entry = InboxEntry(
       id: const Uuid().v4(),
       text: value,
       createdAt: DateTime.now(),
     );
     inbox.insert(0, entry);
-    await _persistEntityMutation(
-      type: 'inbox',
-      id: entry.id,
-      payload: entry.toJson(),
-    );
-    _notifyInboxChanged();
+
+    void rollbackRejectedEntry() {
+      // Remove only this exact optimistic projection, not a row loaded by
+      // an account transition or subsequently modified by another action.
+      final index = inbox.indexWhere((candidate) => identical(candidate, entry));
+      if (index >= 0) {
+        inbox.removeAt(index);
+        _notifyInboxChanged();
+      }
+    }
+
+    try {
+      await _persistEntityMutation(
+        type: 'inbox',
+        id: entry.id,
+        payload: entry.toJson(),
+        scopeGuard: scopeGuard,
+        onScopeRejected: rollbackRejectedEntry,
+        onMutationFailed:
+            scopeGuard == null ? null : rollbackRejectedEntry,
+      );
+    } catch (_) {
+      rollbackRejectedEntry();
+      rethrow;
+    }
+    if (scopeGuard == null || scopeGuard.isCurrent) {
+      _notifyInboxChanged();
+    }
   }
 
   Future<void> deleteInboxEntry(String id) async {
