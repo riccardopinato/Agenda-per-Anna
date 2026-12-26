@@ -99,7 +99,17 @@ extension WorkoutAgendaStore on AgendaStore {
         ),
       );
 
-  Future<WorkoutPlan> saveWorkoutPlan(WorkoutPlan plan) async {
+  Future<WorkoutPlan> saveWorkoutPlan(
+    WorkoutPlan plan, {
+    Cap0160TagEditGuard? guard,
+    WorkoutPlan? expected,
+  }) async {
+    if (guard != null && (!identical(guard.store, this) || !guard.isCurrent)) {
+      throw const Cap0160ScopeChanged();
+    }
+    if (_unreadableStorageKeys.contains(AgendaStore._workoutsKey)) {
+      throw StateError('workout_storage_unavailable');
+    }
     final normalized = plan.copyWith(
       name: plan.name.trim(),
       note: plan.note.trim(),
@@ -116,16 +126,44 @@ extension WorkoutAgendaStore on AgendaStore {
       updatedAt: DateTime.now(),
     );
     final index = workoutPlans.indexWhere((value) => value.id == normalized.id);
+    final previous = index < 0 ? null : workoutPlans[index];
+    // Do not resurrect a deleted plan or overwrite newer edits from a stale
+    // modal. The guarded UI captures the original plan object at entry.
+    if (guard != null && !identical(previous, expected)) {
+      throw StateError('workout_plan_changed');
+    }
     if (index < 0) {
       workoutPlans.add(normalized);
     } else {
       workoutPlans[index] = normalized;
     }
-    await _persistEntityMutation(
-      type: 'workout_plan',
-      id: normalized.id,
-      payload: normalized.toJson(),
-    );
+    void rollbackPlan() {
+      final currentIndex =
+          workoutPlans.indexWhere((value) => value.id == normalized.id);
+      if (currentIndex < 0 ||
+          !identical(workoutPlans[currentIndex], normalized)) {
+        return;
+      }
+      if (previous == null) {
+        workoutPlans.removeAt(currentIndex);
+      } else {
+        workoutPlans[currentIndex] = previous;
+      }
+      _notifyWorkoutChanged();
+    }
+
+    try {
+      await _persistEntityMutation(
+        type: 'workout_plan',
+        id: normalized.id,
+        payload: normalized.toJson(),
+        scopeGuard: guard,
+        onScopeRejected: rollbackPlan,
+      );
+    } catch (_) {
+      rollbackPlan();
+      rethrow;
+    }
     _notifyWorkoutChanged();
     return normalized;
   }

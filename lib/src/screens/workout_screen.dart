@@ -40,13 +40,25 @@ class _WorkoutScreenState extends State<WorkoutScreen> {
   }
 
   Future<void> _openPlanEditor({WorkoutPlan? existing}) async {
+    final guard = Cap0160TagEditGuard(widget.store);
+    if (!guard.isCurrent) return;
     final result = await showWorkoutPlanEditor(
       context,
       store: widget.store,
       existing: existing,
     );
-    if (result == null) return;
-    await widget.store.saveWorkoutPlan(result);
+    if (!mounted || result == null || !guard.isCurrent) return;
+    try {
+      await widget.store.saveWorkoutPlan(result,
+          guard: guard, expected: existing);
+    } on Cap0160ScopeChanged {
+      return;
+    } catch (_) {
+      if (!mounted || !guard.isCurrent) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(AnnaStrings.of(context).d3('shared_operationFailed')),
+      ));
+    }
   }
 
   @override
@@ -801,35 +813,43 @@ Future<WorkoutPlan?> showWorkoutPlanEditor(
   var sport = existing?.sport ?? WorkoutSport.gym;
   final nameController = TextEditingController(text: existing?.name ?? '');
   final noteController = TextEditingController(text: existing?.note ?? '');
-  final exercisesController = TextEditingController(
-    text: existing?.exercises
-            .map((exercise) => _workoutExerciseLabel(exercise, strings))
-            .join('\n') ??
-        '',
-  );
+  final initialExercisesText = existing?.exercises
+          .map((exercise) => _workoutExerciseLabel(exercise, strings))
+          .join('\n') ??
+      '';
+  final exercisesController = TextEditingController(text: initialExercisesText);
   String? error;
 
-  final result = await showModalBottomSheet<WorkoutPlan>(
+  ModalRoute<WorkoutPlan>? sheetRoute;
+  Future<WorkoutPlan?> openSheet() => showModalBottomSheet<WorkoutPlan>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
     builder: (sheetContext) => StatefulBuilder(
       builder: (context, setLocal) {
+        sheetRoute ??= ModalRoute.of<WorkoutPlan>(sheetContext);
+        bool canEditSheet() =>
+            sheetContext.mounted && context.mounted &&
+            sheetRoute?.isActive == true && sheetRoute?.isCurrent == true;
+
         Future<void> importTextFile() async {
+          if (!canEditSheet()) return;
           final file = await FilePicker.pickFile(
             type: FileType.custom,
             allowedExtensions: const ['txt', 'csv'],
           );
-          if (file == null) return;
+          if (!canEditSheet() || file == null) return;
           Uint8List bytes;
           try {
             bytes = await file.readAsBytes();
           } catch (_) {
+            if (!canEditSheet()) return;
             setLocal(
               () => error = strings.cannotReadFile,
             );
             return;
           }
+          if (!canEditSheet()) return;
           if (bytes.isEmpty) {
             setLocal(
               () => error = strings.cannotReadFile,
@@ -852,13 +872,57 @@ Future<WorkoutPlan?> showWorkoutPlanEditor(
         }
 
         void save() {
+          if (!canEditSheet()) return;
           final name = nameController.text.trim();
           if (name.isEmpty) {
             setLocal(() => error = strings.givePlanName);
             return;
           }
-          final exercises =
-              store.parseWorkoutPlanText(exercisesController.text);
+          // Display labels are localized and lossy (for example load
+          // precision and notes). Preserve original rows without reparsing.
+          final List<WorkoutExercise> exercises;
+          if (existing != null &&
+              exercisesController.text == initialExercisesText) {
+            exercises = existing.exercises;
+          } else if (existing != null) {
+            final remaining = <String, List<WorkoutExercise>>{};
+            for (final exercise in existing.exercises) {
+              final label = _workoutExerciseLabel(exercise, strings).trim();
+              if (label.contains('\n') || label.contains('\r')) {
+                // A multiline label cannot be matched safely as individual
+                // input rows. Keep the editor open rather than lose data.
+                setLocal(() => error = strings.freeTextWorkoutPlanHelp);
+                return;
+              }
+              (remaining[label] ??= <WorkoutExercise>[]).add(exercise);
+            }
+            final edited = <WorkoutExercise>[];
+            for (final sourceLine in
+                const LineSplitter().convert(exercisesController.text)) {
+              final line = sourceLine.trim();
+              if (line.isEmpty) continue;
+              final matches = remaining[line];
+              if (matches != null && matches.isNotEmpty) {
+                edited.add(matches.removeAt(0));
+              } else {
+                // A modified presentation label is not an import format.
+                // Ask for the documented plain/structured exercise syntax
+                // instead of silently flattening it into a name.
+                if (line.contains(' · ')) {
+                  setLocal(() => error = strings.freeTextWorkoutPlanHelp);
+                  return;
+                }
+                edited.addAll(store.parseWorkoutPlanText(line));
+              }
+              if (edited.length > 80) {
+                setLocal(() => error = strings.freeTextWorkoutPlanHelp);
+                return;
+              }
+            }
+            exercises = edited;
+          } else {
+            exercises = store.parseWorkoutPlanText(exercisesController.text);
+          }
           final now = DateTime.now();
           Navigator.pop(
             sheetContext,
@@ -975,10 +1039,16 @@ Future<WorkoutPlan?> showWorkoutPlanEditor(
     ),
   );
 
-  nameController.dispose();
-  noteController.dispose();
-  exercisesController.dispose();
-  return result;
+  try {
+    return await openSheet();
+  } finally {
+    // The pop result arrives before the reverse transition disposes the
+    // sheet's TextFields. Keep their controllers alive until route teardown.
+    await sheetRoute?.completed;
+    nameController.dispose();
+    noteController.dispose();
+    exercisesController.dispose();
+  }
 }
 
 String _workoutExerciseLabel(WorkoutExercise exercise, AnnaStrings strings) {
