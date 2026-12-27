@@ -21,12 +21,23 @@ only when the corresponding feature is active.
 | Shared passwords | ciphertext + protocol metadata | transmitted to Supabase | E2EE shared credentials | plaintext password is encrypted client-side |
 | Push | FCM token / Web Push endpoint + delivery metadata | transmitted to Firebase/Supabase/Web Push infrastructure | notifications | necessary for remote delivery |
 | Premium | anonymous technical app-user/install identifier, purchase/entitlement metadata and linked account identifier when available | transmitted to RevenueCat/store in configured Store builds | entitlement check, purchases and restore | RevenueCat may initialize at app startup; no diary/Vault/Cycle content |
-| Calendar | device calendar events | local read-only access | optional calendar overlay | not uploaded as canonical Anna data |
+| Calendar overlay | device calendar events | local read access | optional calendar overlay | external events do not become canonical Anna data |
+| Android calendar export | private appointment title, start/end, all-day flag, time zone and hashed ownership marker | written to one user-selected writable device calendar; Android may sync it to Google if that calendar is synced | optional outbound appointment export | off by default; separate READ/WRITE_CALENDAR permissions; no notes, media, shared appointments or Vault data |
 | Camera/photos | user-selected/captured photos | local by default; may sync/share by explicit feature | diary/memories | OCR is on-device |
 | Microphone/audio | user-recorded voice notes | local by default; may sync by explicit feature | diary | no automatic transcription service |
 | Vault | notes/credentials | local encrypted | private storage | excluded from normal sync/search/backup |
 | Cycle Tracker | intimate health observations | local encrypted in Vault | private cycle tracking | excluded from normal sync/RevenueCat/analytics |
 | Diagnostics | current app does not implement general product analytics | local unless user explicitly copies/shares diagnostics | troubleshooting | do not claim analytics collection that is not shipped |
+
+## Calendar disclosure reconciliation — SOURCE_ONLY / DRAFT
+
+Source reviewed: `main@2be2963025f621ef60b326c04d23b72fe54c4ac5`. This is a technical inventory correction, not approved privacy wording, an artifact inspection, or a Store declaration.
+
+- `tool/prepare_android_platform.py` (blob `1177ade58eef0ee7fe6329a55e3adbdc79608ecd`): generates both `READ_CALENDAR` and `WRITE_CALENDAR`; native `upsertOwnedEvent` requires both permissions and rechecks destination writability. Export includes a SHA-256 ownership marker in the event description, not encryption.
+- `lib/src/android_calendar_sync.dart` (blob `3a5bb4cf51efe5bf086217a0d457db8eeb82eb2e`): export is opt-in, account-scoped and one-way while the app runs; private appointments dated from today until the corresponding date next year (exclusive end), maximum 200 per reconciliation. Appointments with a start but no end are skipped; previous exports remain when sync is disabled. The native implementation refuses to silently recreate a linked event deleted or moved externally.
+- `lib/src/screens/android_calendar_sync_settings.dart` (blob `5afc81003b8dd04774f44c5903d96d8a72485aa0`): explains that Android may sync a selected Google calendar to Google, and requires explicit access and destination selection.
+
+**Unresolved discrepancy:** `legal/privacy.html` (blob `b74becd661634ca66894ff118c5fcb20a6c92ae8`) currently describes the external calendar as read-only. That is accurate only for the overlay, not the separate outbound option. Do not rely on that text as the complete disclosure for the current candidate. Before any Store submission, reconcile the approved privacy text, in-app disclosures, provider/OS sync behavior, exact merged manifest, physical permission/opt-out checks and deletion/retention handling for exported events. Public text and destinations remain unchanged; existing privacy, Data Safety, permission and other release gates remain NOT_VERIFIED.
 
 ## Sharing / sale
 
