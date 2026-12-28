@@ -578,10 +578,35 @@ class WeeklyReviewArchivePage extends StatelessWidget{
 }
 
 /// Finite one-shot local notification horizon; no background permission prompt.
-abstract final class WeeklyReviewReminders{
+abstract final /// The weekly review uses device-wide stable notification IDs. Serialize its
+/// cancel/schedule batches using the same non-poisoning Completer-tail pattern
+/// as AgendaStore, independently of other reminder owners.
+class WeeklyReviewReminderQueue {
+  Future<void> _tail = Future<void>.value();
+
+  Future<void> run(Future<void> Function() reconcile) async {
+    final previous = _tail;
+    final completed = Completer<void>();
+    _tail = completed.future;
+    try {
+      await previous;
+      await reconcile();
+    } finally {
+      completed.complete();
+    }
+  }
+}
+
+class WeeklyReviewReminders{
+ static final _queue = WeeklyReviewReminderQueue();
  static String id(DateTime monday)=>'wr:week:${AgendaStore.dateKey(monday)}';
  static Future<void> reconcile(AgendaStore store)async{
    if(kIsWeb)return;
+   // Read preferences and completed weeks only when this turn starts, not
+   // while an older reconciliation is still scheduling notifications.
+   await _queue.run(() => _reconcile(store));
+ }
+ static Future<void> _reconcile(AgendaStore store)async{
    final prefs=store.preferences,now=DateTime.now(),start=wrMonday(now);
    final service=NotificationService.instance;
    for(var i=0;i<9;i++){
