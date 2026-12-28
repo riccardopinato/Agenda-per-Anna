@@ -1235,6 +1235,9 @@ Future<void> openItemEditor(
   RecurringEditScope recurringEditScope = RecurringEditScope.single;
   bool naturalDraftApplied = false;
   final accountAtOpen = store.activeAccountId;
+  // A stale sheet must not delete an imported/recreated same-ID item in a
+  // different profile, including when the owner switches A -> B -> A.
+  final deleteScopeAtOpen = _RecurringAccountGuard(store);
   bool saving = false;
 
   AgendaItem buildItem({
@@ -1634,8 +1637,24 @@ Future<void> openItemEditor(
                     if (existing != null) ...[
                       Expanded(
                         child: OutlinedButton.icon(
+                          key: const ValueKey('agenda-editor-delete'),
                           icon: const Icon(Icons.delete_outline),
                           onPressed: () async {
+                            if (!deleteScopeAtOpen.isCurrent) {
+                              // Close the stale private editor, as the event
+                              // preparation flow does after a profile change.
+                              if (sheetContext.mounted) {
+                                Navigator.pop(sheetContext);
+                              }
+                              if (editorHostContext.mounted) {
+                                ScaffoldMessenger.of(editorHostContext).showSnackBar(
+                                  SnackBar(content: Text(
+                                    AnnaStrings.of(editorHostContext).v100ShareScopeChanged,
+                                  )),
+                                );
+                              }
+                              return;
+                            }
                             if (existing.isRecurring) {
                               await store.deleteRecurringOccurrence(
                                 existing,
